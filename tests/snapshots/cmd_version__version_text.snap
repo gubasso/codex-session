@@ -3,6 +3,6 @@ source: tests/cmd_version.rs
 assertion_line: 23
 expression: stdout
 ---
-codex-session 0.1.0
+codex-session 0.2.0
 codex <TMP>/bin/codex codex 1.2.3
 account:         default (source: auto)

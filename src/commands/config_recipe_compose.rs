@@ -42,6 +42,10 @@ pub(crate) fn run(
     let config_recipe = args
         .name
         .or_else(|| ctx.config.config_recipe.active.clone());
+    let hook_state = crate::services::hook_trust::collect_before_compose(
+        &session_dir,
+        &ctx.config.paths.state_dir,
+    );
     if let Some(name) = config_recipe.as_deref() {
         let composition = crate::services::config_recipe::compose(
             name,
@@ -53,6 +57,7 @@ pub(crate) fn run(
             },
         )?;
         crate::services::config_recipe::write_session_artifacts(&composition, &session_dir)?;
+        hook_state.restore();
         let meta = crate::services::session::meta::SessionMeta::new(
             Some(name),
             &group_id,
@@ -79,6 +84,7 @@ pub(crate) fn run(
         ctx.ui.write_config_recipe_compose(&view)?;
     } else {
         crate::services::config_recipe::write_stock_session_artifacts(&session_dir)?;
+        hook_state.restore();
         let meta = crate::services::session::meta::SessionMeta::new(
             None,
             &group_id,

@@ -666,3 +666,56 @@ fn held_lock_does_not_stop_a_start_or_lose_a_disable() {
     fx.look("alpha", "g1");
     assert_eq!(fx.look("beta", "g2").enabled(HOOK), Some(false));
 }
+
+const BASELINE: &str = ".codex-session-hook-state.toml";
+const PENDING: &str = ".codex-session-hook-pending.toml";
+
+/// A copy or a restore of the state folder can change the modes.
+#[test]
+fn other_mode_of_a_file_in_the_session_folder_loses_nothing() {
+    let fx = Fixture::new();
+    fx.session("alpha", "g1", &trusted(HOOK, "h1"));
+    let folder = fx.env.named_group_dir("alpha", "g1");
+    set_mode(&folder.join(BASELINE), 0o644);
+    std::fs::write(folder.join(PENDING), "changes = []\n").unwrap();
+    set_mode(&folder.join(PENDING), 0o644);
+
+    let project = "/work/app/.codex/hooks.json:stop:0:0";
+    let state = disabled(HOOK, "h1") + &trusted(project, "hp");
+    let open = fx.open("alpha", "g1", Some(&state), None);
+    set_mode(&folder.join(BASELINE), 0o644);
+    open.close();
+
+    let seen = fx.look("beta", "g2");
+    assert_eq!(seen.enabled(HOOK), Some(false));
+    assert_eq!(seen.hash(project).as_deref(), Some("hp"));
+}
+
+#[test]
+fn broken_pending_file_does_not_hide_later_disables() {
+    let fx = Fixture::new();
+    fx.session("alpha", "g1", &trusted(HOOK, "h1"));
+    let pending = fx.env.named_group_dir("alpha", "g1").join(PENDING);
+    std::fs::write(&pending, "[broken").unwrap();
+
+    fx.session("alpha", "g1", &disabled(HOOK, "h1"));
+    assert_eq!(fx.look("alpha", "g1").enabled(HOOK), Some(false));
+    assert!(!pending.exists());
+}
+
+#[test]
+fn broken_baseline_keeps_a_disable_and_refuses_an_approval() {
+    let fx = Fixture::new();
+    let project = "/work/app/.codex/hooks.json:stop:0:0";
+    fx.session("alpha", "g1", &trusted(HOOK, "h1"));
+    let state = disabled(HOOK, "h1") + &trusted(project, "hp");
+    let open = fx.open("alpha", "g1", Some(&state), None);
+    let baseline = fx.env.named_group_dir("alpha", "g1").join(BASELINE);
+    std::fs::write(baseline, "[broken").unwrap();
+    open.close();
+
+    let seen = fx.look("alpha", "g1");
+    assert_eq!(seen.enabled(HOOK), Some(false));
+    assert_eq!(seen.hash(HOOK).as_deref(), Some("h1"));
+    assert_eq!(seen.entry(project), None);
+}

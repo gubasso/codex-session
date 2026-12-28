@@ -283,10 +283,26 @@ impl<'a> Home<'a> {
 
     /// Read what the session folder changed and no sync moved into the store.
     fn changes(&self) -> Result<Changes, HookTrustError> {
-        let pending = read_toml::<Pending>(&self.pending_path())?.unwrap_or_default();
+        let path = self.pending_path();
+        let pending = read_folder_toml::<Pending>(&path).unwrap_or_else(|err| {
+            // Move the file out of the way, or it hides each later change.
+            log_error("hook-trust.pending", Err(err));
+            let aside = format!("{path}.broken");
+            log_error(
+                "hook-trust.pending",
+                std::fs::rename(path.as_std_path(), aside).map_err(|err| io_error(&path, err)),
+            );
+            None
+        });
+        let pending = pending.unwrap_or_default();
         let had_pending = !pending.changes.is_empty();
         let mut list = pending.changes;
-        let before = read_toml::<Baseline>(&self.baseline_path())?;
+        let before = read_folder_toml::<Baseline>(&self.baseline_path()).unwrap_or_else(|err| {
+            // An empty baseline with no stamp is the safe side: each disable in
+            // the files counts, and no approval does.
+            log_error("hook-trust.baseline", Err(err));
+            Some(Baseline::default())
+        });
         let now = self.read_files(before.as_ref())?;
         // With no baseline, nothing tells a decision from an old copy of one,
         // so nothing counts as a change.
@@ -584,7 +600,14 @@ fn child_table<'t>(parent: &'t mut toml::Table, name: &str) -> Option<&'t mut to
 }
 
 fn read_store(state_dir: &Utf8Path) -> Result<States, HookTrustError> {
-    let store = read_toml::<Store>(&state_dir.join(STORE_FILE))?.unwrap_or_default();
+    let path = state_dir.join(STORE_FILE);
+    let store: Store = match secure_file_read(&path) {
+        Ok(bytes) => parse(&path, &bytes)?,
+        Err(AuthError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Store::default()
+        }
+        Err(err) => return Err(err.into()),
+    };
     // A user can edit the store by hand, so it gets the same filter.
     Ok(store
         .hooks
@@ -598,16 +621,16 @@ fn read_store(state_dir: &Utf8Path) -> Result<States, HookTrustError> {
         .collect())
 }
 
-/// Read a file that this module owns.
-fn read_toml<T: serde::de::DeserializeOwned>(path: &Utf8Path) -> Result<Option<T>, HookTrustError> {
-    let bytes = match secure_file_read(path) {
-        Ok(bytes) => bytes,
-        Err(AuthError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(err) => return Err(err.into()),
-    };
-    parse(path, &bytes).map(Some)
+/// Read a file of this module in a session folder. A copy or a restore can
+/// change its mode, which is harmless, because only the user can enter the
+/// folder.
+fn read_folder_toml<T: serde::de::DeserializeOwned>(
+    path: &Utf8Path,
+) -> Result<Option<T>, HookTrustError> {
+    crate::adapters::fs::secure_read(path)
+        .map_err(AuthError::from)?
+        .map(|bytes| parse(path, &bytes))
+        .transpose()
 }
 
 /// Read a configuration file of Codex.

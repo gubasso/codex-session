@@ -31,10 +31,11 @@ these cases:
 - The contents of a plugin changed.
 - The trust of a plugin hook has no hash of the plugin contents. This is an old
   form, and `codex-session` does not carry it.
-- Two sessions were open at the same time, and the other one changed a stored
-  decision first. Then `codex-session` does not carry what you approved or
-  enabled in this session, because it cannot tell which decision is newer. A
-  disable or a removed trust always counts.
+- A stored decision changed after this session started: another session changed
+  it, or you edited the store. Then `codex-session` does not carry what you
+  approved or enabled in this session, because it cannot tell which decision is
+  newer. A disable or a removed trust always counts. The same rule holds for a
+  session that was killed.
 - You start `codex-session` for the first time after the update that added this
   page. Approve your hooks one more time.
 

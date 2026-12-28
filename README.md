@@ -42,22 +42,29 @@ codex-session login                                  # verify / re-authenticate
 codex-session doctor                                 # full setup validation
 ```
 
-Any verb not owned by the wrapper is forwarded verbatim to `codex`.
+Any verb not owned by the wrapper is forwarded to `codex` with its arguments
+unchanged. The one exception is a command that continues or changes a
+conversation, where the wrapper can put an id in the place of a name, `--last`, or
+`--all`.
 
 ### Conversations
 
-A command that names a conversation by its id or by the name of a rename runs in
-the account and the group that own it, whichever account is selected:
+A command that names a conversation runs in the account and the group that own it,
+whichever account is selected. It takes the id, or the name that you gave the
+conversation with a rename:
 
 ```bash
 codex-session resume <SESSION_ID>             # resume by id
-codex-session exec resume my-talk             # resume by the name of a rename
+codex-session exec resume my-talk             # resume by the name you gave it
 codex-session queue --thread=<SESSION_ID> --message="next step"
-codex-session exec resume --last              # last one of the current group
-codex-session exec resume --last --all-groups # last one of all groups
+codex-session exec resume --last              # last indexed one of the current group
+codex-session exec resume --last --all-groups # last indexed one of all groups
 ```
 
-If the conversation is unknown, or if several conversations have the name, the
+`--last` knows only the conversations of `exec --json` and the ones that you
+resumed through codex-session. It does not know a new conversation of the TUI.
+
+If codex-session finds no owner, or if several conversations have the name, the
 command fails with exit code 75 and Codex does not start.
 [`docs/conversation-routing.md`](./docs/conversation-routing.md) lists each
 command and where it runs.
@@ -84,6 +91,7 @@ $XDG_STATE_HOME/codex-session/
   state/last-account                    LRU pointer (plain text)
   thread-index.jsonl                    cross-account session resume index (JSONL)
   hook-state.toml                       your decisions on hooks, for every account
+  .hook-state.lock                      lock over the decisions on hooks
   accounts/<account>/
     auth.json                           account seed (auth source of truth)
     cooldown.json                       failover cooldown state
@@ -155,7 +163,9 @@ When multiple accounts are registered, running with no `--account` (or with
 `--account auto`) picks the best one using quota-weighted scoring and
 automatically fails over across accounts on rate-limit or auth failures (see
 [`docs/account-auto-selector.md`](./docs/account-auto-selector.md)). Passing
-`--account <name>` pins that account for the invocation with no rotation.
+`--account <name>` pins that account for the invocation with no rotation. A
+command that names a conversation of another account prints a warning and runs in
+the account of the conversation.
 `--max-retries` caps failover attempts; it does not enable failover, because
 failover is on by default for auto. See
 [`docs/auth-gate-spec.md`](./docs/auth-gate-spec.md) for the full

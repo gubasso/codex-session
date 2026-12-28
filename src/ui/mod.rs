@@ -229,6 +229,15 @@ impl Ui {
                 )?;
                 writeln!(
                     stdout,
+                    "{} {}",
+                    styled_text("retention-days:", styles::DIM, use_color),
+                    view.retention_days.map_or_else(
+                        || styled_text("(not set, no clean-up)", styles::DIM, use_color),
+                        |days| days.to_string()
+                    )
+                )?;
+                writeln!(
+                    stdout,
                     "{}      {}",
                     styled_text("child-bin:", styles::DIM, use_color),
                     view.child_bin.as_ref().map_or_else(

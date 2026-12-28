@@ -39,7 +39,7 @@ fn clean_up(env: &TestEnv) {
 }
 
 /// A group folder of `default` with a rollout, an archived rollout, and a
-/// database, all of it eight days old.
+/// database, all of it 31 days old.
 fn old_group(env: &TestEnv, name: &str) -> PathBuf {
     let group = env.group_dir(name);
     for file in [ROLLOUT, ARCHIVED_ROLLOUT, DATABASE] {
@@ -51,7 +51,7 @@ fn old_group(env: &TestEnv, name: &str) -> PathBuf {
     group
 }
 
-/// Set the time of `path` and of everything below it to eight days ago.
+/// Set the time of `path` and of everything below it to 31 days ago.
 fn make_old(path: &Path) {
     let metadata = std::fs::symlink_metadata(path).unwrap();
     if metadata.is_dir() {
@@ -60,7 +60,7 @@ fn make_old(path: &Path) {
         }
     }
     let time = filetime::FileTime::from_system_time(
-        SystemTime::now() - Duration::from_secs(8 * 24 * 3600),
+        SystemTime::now() - Duration::from_secs(31 * 24 * 3600),
     );
     filetime::set_symlink_file_times(path, time, time).unwrap();
 }
@@ -157,6 +157,24 @@ fn running_session_with_old_times_survives() {
     clean_up(&env);
 
     assert!(session.group.join(ROLLOUT).exists());
+}
+
+#[test]
+fn running_session_survives_the_shortest_retention() {
+    let env = new_env();
+    std::fs::write(
+        env.wrapper_user_config_path(),
+        "[session]\nretention_days = 1\n",
+    )
+    .unwrap();
+    let session = RunningSession::start(&env, "running");
+    make_old(&session.group);
+    let unused = old_group(&env, "unused");
+
+    clean_up(&env);
+
+    assert!(session.group.join(ROLLOUT).exists());
+    assert!(!unused.exists());
 }
 
 #[test]

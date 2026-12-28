@@ -3,40 +3,241 @@
 
 mod support;
 
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use predicates::prelude::*;
 use support::TestEnv;
 
+/// An empty group folder of `default` whose last activity is `days` old.
+fn group_of_age(env: &TestEnv, days: u64) -> PathBuf {
+    let group = env.group_dir(&format!("age-{days}"));
+    std::fs::create_dir_all(&group).unwrap();
+    set_age(&group, Duration::from_secs(days * 24 * 3600));
+    group
+}
+
+fn set_age(path: &Path, age: Duration) {
+    let time = filetime::FileTime::from_system_time(SystemTime::now() - age);
+    filetime::set_file_mtime(path, time).unwrap();
+}
+
+/// A folder of the old layout, which the first good start removes.
+fn legacy_folder(env: &TestEnv) -> PathBuf {
+    let legacy = env.legacy_state_sessions_root().join("pid-old");
+    std::fs::create_dir_all(&legacy).unwrap();
+    set_age(&legacy, Duration::from_secs(48 * 3600));
+    legacy
+}
+
+fn write_user_config(env: &TestEnv, contents: &str) {
+    std::fs::write(env.wrapper_user_config_path(), contents).unwrap();
+}
+
+/// Start with a mistake in the configuration. It must delete nothing.
+fn assert_refused(env: &TestEnv, start: &mut assert_cmd::Command) -> String {
+    let group = group_of_age(env, 10_000);
+    let legacy = legacy_folder(env);
+
+    let assert = start.timeout(Duration::from_secs(10)).assert().code(78);
+
+    assert!(group.exists(), "a refused start deleted a group folder");
+    assert!(legacy.exists(), "a refused start deleted a legacy folder");
+    String::from_utf8(assert.get_output().stderr.clone()).unwrap()
+}
+
 #[test]
-fn prune_stale_sessions_under_new_accounts_tree() {
+fn a_group_folder_stays_for_thirty_days_by_default() {
     let env = TestEnv::new();
     env.make_fake_codex_printing_stdout("OK");
-
-    let groups_root = env.groups_root();
-    let fresh = groups_root.join("fresh");
-    let old = groups_root.join("old");
-    let ancient = groups_root.join("ancient");
-    std::fs::create_dir_all(&fresh).unwrap();
-    std::fs::create_dir_all(&old).unwrap();
-    std::fs::create_dir_all(&ancient).unwrap();
-
-    let now = std::time::SystemTime::now();
-    let one_day = now - std::time::Duration::from_secs(24 * 3600);
-    let eight_days = now - std::time::Duration::from_secs(8 * 24 * 3600);
-    let thirty_days = now - std::time::Duration::from_secs(30 * 24 * 3600);
-    filetime::set_file_mtime(&fresh, filetime::FileTime::from_system_time(one_day)).unwrap();
-    filetime::set_file_mtime(&old, filetime::FileTime::from_system_time(eight_days)).unwrap();
-    filetime::set_file_mtime(&ancient, filetime::FileTime::from_system_time(thirty_days)).unwrap();
+    let kept = group_of_age(&env, 29);
+    let removed = group_of_age(&env, 31);
 
     env.cmd().arg("exec").assert().success().stdout("OK");
 
-    assert!(fresh.exists(), "fresh session directory should remain");
-    assert!(
-        !old.exists(),
-        "8-day-old session directory should be pruned"
-    );
-    assert!(
-        !ancient.exists(),
-        "30-day-old session directory should be pruned"
-    );
+    assert!(kept.exists());
+    assert!(!removed.exists());
+}
+
+#[test]
+fn the_user_file_sets_the_retention() {
+    let env = TestEnv::new();
+    env.make_fake_codex();
+    let young = group_of_age(&env, 2);
+    let middle = group_of_age(&env, 99);
+    let old = group_of_age(&env, 101);
+
+    write_user_config(&env, "[session]\nretention_days = 4294967295\n");
+    env.cmd().arg("version").assert().success();
+    assert!(old.exists());
+
+    write_user_config(&env, "[session]\nretention_days = 100\n");
+    env.cmd().arg("version").assert().success();
+    assert!(middle.exists());
+    assert!(!old.exists());
+
+    write_user_config(&env, "[session]\nretention_days = 1\n");
+    env.cmd().arg("version").assert().success();
+    assert!(!young.exists());
+    assert!(!middle.exists());
+}
+
+#[test]
+fn an_empty_session_table_means_the_default() {
+    let env = TestEnv::new();
+    env.make_fake_codex();
+    write_user_config(&env, "[session]\n");
+    let kept = group_of_age(&env, 29);
+    let removed = group_of_age(&env, 31);
+
+    env.cmd().arg("version").assert().success();
+
+    assert!(kept.exists());
+    assert!(!removed.exists());
+}
+
+#[test]
+fn a_wrong_retention_deletes_nothing() {
+    for value in [
+        "0",
+        "-1",
+        "1.5",
+        "30.0",
+        "\"30\"",
+        "true",
+        "[30]",
+        "4294967296",
+        "99999999999999999999",
+    ] {
+        let env = TestEnv::new();
+        env.make_fake_codex();
+        write_user_config(&env, &format!("[session]\nretention_days = {value}\n"));
+
+        let stderr = assert_refused(&env, env.cmd().arg("version"));
+
+        let file = env.wrapper_user_config_path();
+        for part in [
+            file.to_str().unwrap(),
+            "`retention_days` must be a whole number from 1 to 4294967295",
+        ] {
+            assert!(stderr.contains(part), "{value}: no `{part}` in {stderr}");
+        }
+    }
+}
+
+#[test]
+fn an_unknown_session_key_deletes_nothing() {
+    let env = TestEnv::new();
+    env.make_fake_codex();
+    write_user_config(&env, "[session]\nretention_dais = 90\n");
+
+    let stderr = assert_refused(&env, env.cmd().arg("version"));
+
+    assert!(stderr.contains("unknown key `retention_dais`"), "{stderr}");
+}
+
+#[test]
+fn a_project_file_cannot_set_the_retention() {
+    for value in ["1", "90", "0", "99999999999999999999"] {
+        let env = TestEnv::new();
+        env.make_fake_codex();
+        write_user_config(&env, "[session]\nretention_days = 90\n");
+        let below = env.home.join("repo/below");
+        let project = env.home.join("repo/.codex-session/config.toml");
+        std::fs::create_dir_all(&below).unwrap();
+        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+        std::fs::write(&project, format!("[session]\nretention_days = {value}\n")).unwrap();
+
+        let stderr = assert_refused(&env, env.cmd().current_dir(&below).arg("version"));
+
+        for part in [
+            project.to_str().unwrap(),
+            "`retention_days`",
+            env.wrapper_user_config_path().to_str().unwrap(),
+        ] {
+            assert!(stderr.contains(part), "{value}: no `{part}` in {stderr}");
+        }
+    }
+}
+
+#[test]
+fn no_environment_variable_sets_the_retention() {
+    let env = TestEnv::new();
+    env.make_fake_codex();
+    let group = group_of_age(&env, 29);
+
+    env.cmd()
+        .env("CODEX_SESSION_RETENTION_DAYS", "1")
+        .env("CODEX_SESSION_SESSION_RETENTION_DAYS", "1")
+        .arg("version")
+        .assert()
+        .success();
+
+    assert!(group.exists());
+}
+
+#[test]
+fn an_explicit_file_without_the_key_cleans_up_no_group_folder() {
+    let env = TestEnv::new();
+    env.make_fake_codex();
+    write_user_config(&env, "[session]\nretention_days = 1\n");
+    let group = group_of_age(&env, 10_000);
+    let explicit = env.tmp.path().join("explicit.toml");
+    let start = |contents: &str| {
+        std::fs::write(&explicit, contents).unwrap();
+        env.cmd()
+            .env("RUST_LOG", "debug")
+            .arg("--log-stderr")
+            .args(["--config", explicit.to_str().unwrap(), "config", "status"])
+            .assert()
+            .success()
+    };
+
+    for contents in ["", "[session]\n"] {
+        start(contents)
+            .stdout(predicate::str::contains(
+                "retention-days: (not set, no clean-up)",
+            ))
+            .stderr(predicate::str::contains(
+                "the --config file does not set retention_days",
+            ));
+        assert!(group.exists());
+    }
+
+    start("[session]\nretention_days = 20000\n")
+        .stdout(predicate::str::contains("retention-days: 20000"));
+    assert!(group.exists());
+
+    start("[session]\nretention_days = 90\n");
+    assert!(!group.exists());
+}
+
+#[test]
+fn an_unreadable_user_file_deletes_nothing() {
+    type Prepare = fn(&Path);
+    let cases: [(&str, Prepare); 3] = [
+        ("no permission", |file| {
+            std::fs::write(file, "[session]\nretention_days = 90\n").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }),
+        ("dangling link", |file| {
+            symlink("missing.toml", file).unwrap();
+        }),
+        ("folder", |file| std::fs::create_dir(file).unwrap()),
+    ];
+    for (case, prepare) in cases {
+        let env = TestEnv::new();
+        env.make_fake_codex();
+        prepare(&env.wrapper_user_config_path());
+
+        let stderr = assert_refused(&env, env.cmd().arg("version"));
+
+        assert!(
+            stderr.contains("cannot read the configuration file"),
+            "{case}: {stderr}"
+        );
+    }
 }
 
 #[test]

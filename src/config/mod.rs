@@ -9,10 +9,18 @@ pub(crate) mod error;
 
 pub(crate) use error::{ConfigError, ManifestYamlError};
 
+use std::num::NonZeroU32;
+use std::time::Duration;
+
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::ValueEnum;
 use figment::{Figment, providers::Format as _};
 use serde::{Deserialize, Serialize};
+
+/// How many days a group folder stays after its last activity, when the user
+/// sets no `retention_days`.
+#[allow(clippy::unwrap_used)] // Evaluated at compile time.
+const DEFAULT_RETENTION_DAYS: NonZeroU32 = NonZeroU32::new(30).unwrap();
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -24,6 +32,7 @@ pub(crate) struct Config {
     #[serde(rename = "config-recipe")]
     pub(crate) config_recipe: ConfigRecipeConfig,
     pub(crate) account: AccountConfig,
+    pub(crate) session: SessionConfig,
     #[serde(skip)]
     pub(crate) sources: ConfigSources,
 }
@@ -74,6 +83,23 @@ pub(crate) struct AccountConfig {
     pub(crate) weekly_floor: f64,
     pub(crate) five_hour_threshold: f64,
     pub(crate) five_hour_weight: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SessionConfig {
+    /// `None` when the `--config` file does not set the key. The time that the
+    /// user chose is then unknown, and no group folder is cleaned up.
+    pub(crate) retention_days: Option<NonZeroU32>,
+}
+
+impl SessionConfig {
+    /// How long a group folder stays after its last activity.
+    pub(crate) fn retention(&self) -> Option<Duration> {
+        // No overflow: the largest `u32` of days fits in a `u64` of seconds.
+        self.retention_days
+            .map(|days| Duration::from_secs(u64::from(days.get()) * 24 * 3600))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ValueEnum)]
@@ -133,6 +159,7 @@ struct FileConfig {
     #[serde(rename = "config-recipe")]
     config_recipe: Option<FileConfigRecipeConfig>,
     account: Option<FileAccountConfig>,
+    session: Option<FileSessionConfig>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -168,6 +195,12 @@ struct FileConfigRecipeConfig {
     recipes_dir: Option<Utf8PathBuf>,
     configs_dir: Option<Utf8PathBuf>,
     profiles_dir: Option<Utf8PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct FileSessionConfig {
+    retention_days: Option<NonZeroU32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -250,6 +283,14 @@ impl Default for AccountConfig {
     }
 }
 
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: Some(DEFAULT_RETENTION_DAYS),
+        }
+    }
+}
+
 impl Config {
     fn defaults() -> Result<Self, ConfigError> {
         let Some(project_dirs) = directories::ProjectDirs::from("", "", "codex-session") else {
@@ -288,6 +329,7 @@ impl Config {
             child: ChildConfig::default(),
             config_recipe,
             account: AccountConfig::default(),
+            session: SessionConfig::default(),
             sources: ConfigSources::default(),
         })
     }
@@ -295,12 +337,8 @@ impl Config {
     pub(crate) fn load(cli: &CliOverrides) -> Result<Self, ConfigError> {
         let mut config = Self::defaults()?;
         let explicit = cli.config_file.clone();
-        let user = if explicit.is_none() {
-            let path = user_config_path()?;
-            (!is_absent(&path)).then_some(path)
-        } else {
-            None
-        };
+        let user_file = user_config_path()?;
+        let user = (explicit.is_none() && !is_absent(&user_file)).then(|| user_file.clone());
         let project = if explicit.is_none() {
             find_project_config(std::env::current_dir().map_err(ConfigError::CurrentDir)?)?
         } else {
@@ -311,13 +349,15 @@ impl Config {
             if !path.is_file() {
                 return Err(ConfigError::ExplicitConfigMissing(path.clone()));
             }
-            apply_file_layer(&mut config, path)?;
+            // The user file is not read, so its `retention_days` is unknown.
+            config.session.retention_days = None;
+            apply_file_config(&mut config, read_file_layer(path)?);
         } else {
             if let Some(path) = user.as_ref() {
-                apply_file_layer(&mut config, path)?;
+                apply_file_config(&mut config, read_file_layer(path)?);
             }
             if let Some(path) = project.as_ref() {
-                apply_file_layer(&mut config, path)?;
+                apply_file_config(&mut config, read_project_layer(path, &user_file)?);
             }
         }
 
@@ -342,13 +382,37 @@ pub(crate) fn resolve_home_dir() -> Result<Utf8PathBuf, ConfigError> {
     Utf8PathBuf::try_from(base_dirs.home_dir().to_path_buf()).map_err(ConfigError::from)
 }
 
-fn apply_file_layer(config: &mut Config, path: &Utf8PathBuf) -> Result<(), ConfigError> {
+fn read_file_layer(path: &Utf8PathBuf) -> Result<FileConfig, ConfigError> {
     make_sure_readable(path)?;
-    let parsed = Figment::from(figment::providers::Toml::file_exact(path.as_std_path()))
+    Figment::from(figment::providers::Toml::file_exact(path.as_std_path()))
         .extract::<FileConfig>()
-        .map_err(|source| map_figment_file_error(path, source))?;
-    apply_file_config(config, parsed);
-    Ok(())
+        .map_err(|source| map_figment_file_error(path, source))
+}
+
+/// Read a project file. It belongs to a repository, and `retention_days`
+/// decides over the conversations of every account, so it cannot set the key.
+fn read_project_layer(
+    path: &Utf8PathBuf,
+    user_file: &Utf8PathBuf,
+) -> Result<FileConfig, ConfigError> {
+    let err = match read_file_layer(path) {
+        Ok(layer)
+            if layer
+                .session
+                .as_ref()
+                .is_none_or(|session| session.retention_days.is_none()) =>
+        {
+            return Ok(layer);
+        }
+        Ok(_) | Err(ConfigError::InvalidRetentionDays { .. }) => {
+            ConfigError::ProjectRetentionDays {
+                path: path.clone(),
+                user_file: user_file.clone(),
+            }
+        }
+        Err(err) => err,
+    };
+    Err(err)
 }
 
 /// Fail when `path` is not a regular file that opens. If the file vanishes or
@@ -444,6 +508,12 @@ fn apply_file_config(config: &mut Config, layer: FileConfig) {
         if let Some(profiles_dir) = config_recipe.profiles_dir {
             config.config_recipe.profiles_dir = profiles_dir;
         }
+    }
+
+    if let Some(session) = layer.session
+        && session.retention_days.is_some()
+    {
+        config.session.retention_days = session.retention_days;
     }
 
     if let Some(account) = layer.account {
@@ -619,11 +689,24 @@ fn map_figment_file_error(path: &Utf8PathBuf, source: figment::Error) -> ConfigE
             key: key.clone(),
             path: path.clone(),
         },
+        _ if concerns_retention_days(&source) => ConfigError::InvalidRetentionDays {
+            path: path.clone(),
+            source,
+        },
         _ => ConfigError::Parse {
             path: path.clone(),
             source,
         },
     }
+}
+
+/// True when the value of `retention_days` caused the error. A number that TOML
+/// itself cannot hold fails in the parser, which quotes the line but gives no
+/// key path.
+fn concerns_retention_days(source: &figment::Error) -> bool {
+    const KEY: &str = "retention_days";
+    source.path.iter().any(|segment| segment == KEY)
+        || matches!(&source.kind, figment::error::Kind::Message(text) if text.contains(KEY))
 }
 
 fn parse_log_format(key: &str, value: &str) -> Result<LogFormat, ConfigError> {

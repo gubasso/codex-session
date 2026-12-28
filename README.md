@@ -109,9 +109,10 @@ $XDG_STATE_HOME/codex-session/
       session-meta.json                 session metadata
 ```
 
-A clean-up deletes a group folder, with its conversations, seven days after its
-last activity. It keeps the folder of a running session. See
-[`docs/session-lifetime.md`](./docs/session-lifetime.md).
+A clean-up deletes a group folder, with its conversations, 30 days after its last
+activity. It keeps the folder of a running session. To change the number of days, set
+`retention_days` in the user configuration file. See
+[`docs/session-lifetime.md`](./docs/session-lifetime.md#the-key-retention_days).
 
 If the wrapper configuration exists but cannot be read, each command that reads it
 fails with exit code 78. This includes a file with no read permission, a symbolic

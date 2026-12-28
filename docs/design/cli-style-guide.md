@@ -332,6 +332,7 @@ accounts:             2 (1 in cooldown)
 active-auth:          true
 session-root:         /home/gu/.local/state/codex-session/sessions
 session-source:       default
+retention-days:       30
 child-bin:            /usr/local/bin/codex
 layers:
   base => /path/to/base.toml (exists=true)

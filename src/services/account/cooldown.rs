@@ -149,6 +149,7 @@ mod tests {
             },
             log: crate::config::LogConfig::default(),
             account: crate::config::AccountConfig::default(),
+            session: crate::config::SessionConfig::default(),
             sources: crate::config::ConfigSources::default(),
         }
     }

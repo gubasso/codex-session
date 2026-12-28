@@ -34,8 +34,13 @@ An unknown id gives exit code 75 in every row, and Codex does not start.
 | --------------------------------------------------------------------- | ------------------------------------------- |
 | `resume <name>`, `exec resume <name>`                                 | owner, with the id in the place of the name |
 | `fork <name>`, `exec fork <name>`                                     | owner, with the id in the place of the name |
-| `queue --thread=<name>`, `archive`, `unarchive`, `delete` with a name | owner                                       |
-| `delete --force <name>`                                               | owner, and Codex refuses it                 |
+| `queue --thread=<name>`, `archive`, `unarchive`, `delete` with a name | owner, with the id in the place of the name |
+| `delete --force <name>`                                               | owner, with the name, and Codex refuses it  |
+
+Codex searches a name by other rules than codex-session, and a first message
+counts as a name there. So it can take another conversation, and codex-session
+hands it the id. `delete <name>` still asks before it deletes, and the question
+shows the id.
 
 Codex records a name when the user renames a conversation. The last name counts.
 Codex also shows the first message of a conversation as its label. codex-session
@@ -52,9 +57,8 @@ codex-session finds a conversation of any working directory, also without `--all
 If conversations of two directories have the same name, the command fails and
 lists the ids.
 
-`delete --force` accepts only an id. codex-session never puts an id in the place
-of the name there, because that turns a refused command into a deletion with no
-question.
+`delete --force` accepts only an id. codex-session keeps the name there, because an
+id turns a refused command into a deletion with no question.
 
 ## Commands that name none
 
@@ -73,7 +77,11 @@ task.
 With `--last`, the first argument is the prompt and not a conversation. The
 wrapper puts the id of the last conversation directly after `resume` or `fork`.
 The index holds only the conversations of `exec --json` and the ones that a resume
-added.
+added. After a deletion of the last indexed conversation, `--last` fails until a
+new one is indexed.
+
+`--all-groups` is an option of codex-session and works only with `--last` or
+`--all`. With an id or a name, Codex gets the option and refuses it.
 
 With `--remote`, the conversation lives on another server. The command then runs
 in the selected account.

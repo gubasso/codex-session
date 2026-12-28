@@ -90,6 +90,14 @@ fn find_owner(
     ctx: &crate::context::AppContext,
     conversation: &str,
 ) -> Result<Owner, crate::error::AppError> {
+    // Codex accepts an id in capital letters and stores it in small ones.
+    let lower_case;
+    let conversation = if rollout_scan::is_uuid(conversation) {
+        lower_case = conversation.to_ascii_lowercase();
+        &lower_case
+    } else {
+        conversation
+    };
     let state_dir = &ctx.config.paths.state_dir;
     if let Some(entry) = thread_index::lookup(state_dir, conversation)? {
         return Owner::from_index(entry);
@@ -256,15 +264,7 @@ pub(super) fn run_resume(
         }
         Target::Named(conversations) => {
             let owner = find_common_owner(ctx, conversations)?;
-            // For a name, `exec resume` and `exec fork` can take another
-            // conversation. The other commands keep the name: codex refuses an
-            // ambiguous one there, and `delete --force` must not get an id that
-            // the user did not write.
-            let argv = if starts_turn {
-                conversation::name_to_id(argv, &owner.thread_id)
-            } else {
-                argv.to_vec()
-            };
+            let argv = conversation::name_to_id(argv, &owner.thread_id);
             (owner, argv)
         }
     };

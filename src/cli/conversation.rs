@@ -320,12 +320,21 @@ struct LastFlag {
     ends_images: bool,
 }
 
+/// A `--thread` option.
+struct Thread {
+    at: usize,
+    value: String,
+}
+
+#[allow(clippy::struct_excessive_bools)] // One flag for each option that counts.
 struct Parsed {
     command: Command,
     command_at: usize,
     /// Positions of the arguments after the command.
     words: Vec<usize>,
-    threads: Vec<String>,
+    threads: Vec<Thread>,
+    /// `--force` of `delete`.
+    force: bool,
     last_flags: Vec<LastFlag>,
     last: bool,
     all: bool,
@@ -378,6 +387,7 @@ fn parse(argv: &[OsString]) -> Option<Parsed> {
         command_at,
         words: Vec::new(),
         threads: Vec::new(),
+        force: false,
         last_flags: Vec::new(),
         last: false,
         all: false,
@@ -398,7 +408,13 @@ fn parse(argv: &[OsString]) -> Option<Parsed> {
                     "--all" => parsed.all = true,
                     "--all-groups" => parsed.all_groups = true,
                     "--thread" => {
-                        parsed.threads.extend(value);
+                        parsed
+                            .threads
+                            .extend(value.map(|value| Thread { at, value }));
+                        continue;
+                    }
+                    "--force" => {
+                        parsed.force = true;
                         continue;
                     }
                     _ => continue,
@@ -429,7 +445,15 @@ pub(crate) fn target(argv: &[OsString]) -> Target {
         Command::Queue | Command::MigrateRollouts if parsed.threads.is_empty() => {
             return Target::None;
         }
-        Command::Queue | Command::MigrateRollouts => return Target::Named(parsed.threads),
+        Command::Queue | Command::MigrateRollouts => {
+            return Target::Named(
+                parsed
+                    .threads
+                    .into_iter()
+                    .map(|thread| thread.value)
+                    .collect(),
+            );
+        }
         // The first argument is then the prompt.
         Command::Resume | Command::ExecResume | Command::Fork if parsed.last => {
             return Target::Last {
@@ -474,11 +498,34 @@ pub(crate) fn last_to_id(argv: &[OsString], id: &str) -> Vec<OsString> {
     result
 }
 
-/// Put the id in the place of the name that the command has as its argument.
+/// Put the id in the place of the name.
+///
+/// Codex searches a name again by its own rules and can take another
+/// conversation, so it must not get the name. `delete --force` is the
+/// exception: codex refuses a name there, and an id turns that refusal into a
+/// deletion with no question. `migrate-rollouts` takes no name at all.
 pub(crate) fn name_to_id(argv: &[OsString], id: &str) -> Vec<OsString> {
     let mut result = argv.to_vec();
-    if let Some(at) = parse(argv).and_then(|parsed| parsed.words.first().copied()) {
-        result[at] = OsString::from(id);
+    let Some(parsed) = parse(argv) else {
+        return result;
+    };
+    match parsed.command {
+        Command::MigrateRollouts => {}
+        Command::Delete if parsed.force => {}
+        Command::Queue => {
+            for Thread { at, .. } in parsed.threads {
+                if argv[at] == "--thread" {
+                    result[at + 1] = OsString::from(id);
+                } else {
+                    result[at] = OsString::from(format!("--thread={id}"));
+                }
+            }
+        }
+        _ => {
+            if let Some(at) = parsed.words.first() {
+                result[*at] = OsString::from(id);
+            }
+        }
     }
     result
 }
@@ -771,6 +818,29 @@ mod tests {
             name_to_id(&av("-m talk exec resume --json talk talk"), "ID"),
             av("-m talk exec resume --json ID talk")
         );
+        for (line, expected) in [
+            (
+                "queue --thread talk --message talk",
+                "queue --thread ID --message talk",
+            ),
+            (
+                "queue --message talk --thread=talk",
+                "queue --message talk --thread=ID",
+            ),
+            ("archive -m talk talk", "archive -m talk ID"),
+            ("unarchive talk", "unarchive ID"),
+            ("delete talk", "delete ID"),
+            ("delete -- talk", "delete -- ID"),
+        ] {
+            assert_eq!(name_to_id(&av(line), "ID"), av(expected), "argv: {line}");
+        }
+    }
+
+    #[test]
+    fn name_to_id_never_forces_a_deletion() {
+        for line in ["delete --force talk", "delete talk --force"] {
+            assert_eq!(name_to_id(&av(line), "ID"), av(line));
+        }
     }
 
     #[test]

@@ -266,7 +266,7 @@ fn ambiguous_name_lists_the_ids() {
 }
 
 #[test]
-fn name_is_replaced_by_its_id_for_resume_and_fork() {
+fn name_is_replaced_by_its_id() {
     let env = env_with_name();
     for (args, expected) in [
         (
@@ -279,15 +279,74 @@ fn name_is_replaced_by_its_id_for_resume_and_fork() {
         ),
         (&["fork", NAME], &["fork", ID]),
         (&["exec", "fork", NAME, "hi"], &["exec", "fork", ID, "hi"]),
-        (&["queue", "--thread", NAME], &["queue", "--thread", NAME]),
-        (&["archive", NAME], &["archive", NAME]),
-        (&["unarchive", NAME], &["unarchive", NAME]),
-        (&["delete", NAME], &["delete", NAME]),
+        (&["queue", "--thread", NAME], &["queue", "--thread", ID]),
+        (&["archive", NAME], &["archive", ID]),
+        (&["unarchive", NAME], &["unarchive", ID]),
+        (&["delete", NAME], &["delete", ID]),
         (&["delete", "--force", NAME], &["delete", "--force", NAME]),
     ] {
         assert_eq!(child_argv(&env, args), expected);
         assert_owner(&env, args);
     }
+}
+
+/// The conversation `ID` comes from `exec` and has the name. The first message of
+/// the interactive conversation `OTHER_ID` in the same group is the same text, and
+/// codex takes a first message as a name.
+fn env_with_first_message_like_the_name() -> TestEnv {
+    let env = new_env();
+    for (id, source, message) in [(ID, "exec", "hello"), (OTHER_ID, "cli", NAME)] {
+        write_file(
+            &owner_dir(&env).join(format!(
+                "sessions/2026/12/20/rollout-2026-12-20T10-00-00-{id}.jsonl"
+            )),
+            &format!(
+                "{{\"type\":\"session_meta\",\
+                \"payload\":{{\"id\":\"{id}\",\"source\":\"{source}\"}}}}\n\
+                {{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\
+                \"message\":\"{message}\"}}}}\n"
+            ),
+        );
+    }
+    rename(&env, "beta", "own", ID, NAME);
+    env
+}
+
+#[test]
+fn delete_and_archive_name_the_renamed_conversation() {
+    let env = env_with_first_message_like_the_name();
+    assert_eq!(child_argv(&env, &["delete", NAME]), ["delete", ID]);
+    assert_eq!(child_argv(&env, &["archive", NAME]), ["archive", ID]);
+}
+
+#[test]
+fn queue_names_the_renamed_conversation_when_it_is_archived() {
+    let env = env_with_first_message_like_the_name();
+    let file = format!("rollout-2026-12-20T10-00-00-{ID}.jsonl");
+    let archive = owner_dir(&env).join("archived_sessions");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::rename(
+        owner_dir(&env).join("sessions/2026/12/20").join(&file),
+        archive.join(&file),
+    )
+    .unwrap();
+    assert_eq!(
+        child_argv(&env, &["queue", "--thread", NAME, "--message", "x"]),
+        ["queue", "--thread", ID, "--message", "x"]
+    );
+    assert_eq!(
+        child_argv(&env, &["queue", &format!("--thread={NAME}")]),
+        ["queue".to_owned(), format!("--thread={ID}")]
+    );
+}
+
+#[test]
+fn id_in_capital_letters_routes_to_owner() {
+    let env = env_with_conversation();
+    let id = ID.to_uppercase();
+    assert_owner(&env, &["archive", &id]);
+    assert_owner(&env, &["resume", &id]);
+    assert_owner(&env, &["migrate-rollouts", "--thread", &id]);
 }
 
 #[test]

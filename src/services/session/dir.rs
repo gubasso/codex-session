@@ -54,9 +54,11 @@ pub(crate) fn resolve_session_root(
 ///
 /// The owner keeps the value until the child ended and the work after it is
 /// done. The type is not `Clone`, so that a session has exactly one owner.
+/// While the value lives, its lease keeps the clean-up away from the folder.
 #[derive(Debug)]
 pub(crate) struct SessionDir {
     pub(crate) path: Utf8PathBuf,
+    _lease: Option<super::lease::Lease>,
 }
 
 pub(crate) fn session_dir(
@@ -71,8 +73,24 @@ pub(crate) fn session_dir(
     let groups = account_dir.join("groups");
     secure_dir(&groups)?;
     let group = groups.join(group_id);
+    // Before the folder exists, so that no clean-up deletes it in between.
+    // A failed lock does not stop the session: some filesystems have no
+    // `flock`. The clean-up then fails to lock too, and keeps the folder.
+    let lease = super::lease::acquire_shared(&account_dir, group_id)
+        .inspect_err(|err| {
+            tracing::warn!(
+                op = "session.lease",
+                outcome = "error",
+                path = %group,
+                err = %err
+            );
+        })
+        .ok();
     secure_dir(&group)?;
-    Ok(SessionDir { path: group })
+    Ok(SessionDir {
+        path: group,
+        _lease: lease,
+    })
 }
 
 /// Result of a non-mutating session-root inspection.
@@ -241,7 +259,7 @@ fn validate_root(path: &Utf8Path) -> Result<(), crate::config::ConfigError> {
     Ok(())
 }
 
-fn secure_dir(path: &Utf8Path) -> Result<(), crate::config::ConfigError> {
+pub(super) fn secure_dir(path: &Utf8Path) -> Result<(), crate::config::ConfigError> {
     if std::fs::symlink_metadata(path.as_std_path()).is_ok_and(|meta| meta.file_type().is_symlink())
     {
         return Err(crate::config::ConfigError::SessionDirUnresolvable {

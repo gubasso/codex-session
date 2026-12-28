@@ -64,7 +64,7 @@ codex-session exec resume --last --all-groups # last indexed one of all groups
 `--last` knows only the conversations of `exec --json` and the ones that you
 resumed through codex-session. It does not know a new conversation of the TUI.
 
-If codex-session finds no owner, or if several conversations have the name, the
+If the conversation is unknown, or if several conversations have the name, the
 command fails with exit code 75 and Codex does not start.
 [`docs/conversation-routing.md`](./docs/conversation-routing.md) lists each
 command and where it runs.

@@ -11,6 +11,7 @@ pub(crate) mod argv;
 pub(crate) mod completion;
 pub(crate) mod config;
 pub(crate) mod config_recipe;
+pub(crate) mod conversation;
 pub(crate) mod doctor;
 pub(crate) mod exit;
 pub(crate) mod version;

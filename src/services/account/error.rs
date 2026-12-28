@@ -54,6 +54,14 @@ pub(crate) struct ThreadCandidate {
     pub(crate) created_at: String,
 }
 
+/// A conversation and its owner.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct ConversationMatch {
+    pub(crate) thread_id: String,
+    pub(crate) account: AccountId,
+    pub(crate) group_id: String,
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ResumeIndexScope {
@@ -115,11 +123,21 @@ pub(crate) enum AccountError {
         others: Vec<AccountOutcomeLine>,
     },
 
-    #[error("resume owner missing for thread {thread_id}")]
+    #[error("no owner found for conversation {conversation}")]
     ResumeOwnerMissing {
-        thread_id: String,
+        /// The id or the name that the command gave.
+        conversation: String,
         recent: Vec<ThreadCandidate>,
     },
+
+    #[error("several conversations have the name {name}")]
+    ConversationAmbiguous {
+        name: String,
+        matches: Vec<ConversationMatch>,
+    },
+
+    #[error("the conversations have different owners")]
+    ConversationOwnersDiffer { matches: Vec<ConversationMatch> },
 
     #[error("no recorded threads to resume")]
     ResumeIndexEmpty { scope: ResumeIndexScope },
@@ -169,6 +187,8 @@ impl AccountError {
             Self::AutoExhausted { .. } => "account-auto-exhausted",
             Self::ResumeBlocked { .. } => "account-resume-blocked",
             Self::ResumeOwnerMissing { .. } => "account-resume-owner-missing",
+            Self::ConversationAmbiguous { .. } => "account-conversation-ambiguous",
+            Self::ConversationOwnersDiffer { .. } => "account-conversation-owners-differ",
             Self::ResumeIndexEmpty { .. } => "account-resume-index-empty",
             Self::ResumeNoRollout { .. } => "account-resume-no-rollout",
             Self::AuthMissing { .. } => "account-auth-missing",
@@ -205,6 +225,8 @@ impl AccountError {
             | Self::AutoExhausted { .. }
             | Self::ResumeBlocked { .. }
             | Self::ResumeOwnerMissing { .. }
+            | Self::ConversationAmbiguous { .. }
+            | Self::ConversationOwnersDiffer { .. }
             | Self::ResumeIndexEmpty { .. }
             | Self::ResumeNoRollout { .. }
             | Self::AuthMissing { .. }

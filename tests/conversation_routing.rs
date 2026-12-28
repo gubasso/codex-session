@@ -1,0 +1,422 @@
+#![allow(clippy::unwrap_used)]
+#![allow(missing_docs)]
+
+//! Each command that names a conversation runs in the account and the group of
+//! that conversation. The conversations here belong to `beta/own`, and the
+//! automatic choice takes another account.
+
+mod support;
+
+use std::path::PathBuf;
+use support::TestEnv;
+
+const ID: &str = "019e8e4f-8428-70d3-8f18-d263b73f739d";
+const OTHER_ID: &str = "019e8e50-8428-70d3-8f18-d263b73f7300";
+const UNKNOWN_ID: &str = "019e8e51-8428-70d3-8f18-d263b73f7311";
+const NAME: &str = "my-talk";
+
+fn new_env() -> TestEnv {
+    let env = TestEnv::new();
+    env.make_fake_codex();
+    env.seed_account("beta", "{\"token\":\"beta\"}\n");
+    env.seed_account("alpha", "{\"token\":\"alpha\"}\n");
+    // `beta` has the least quota left, so the automatic choice avoids it.
+    for (account, left) in [("default", 90.0), ("alpha", 80.0), ("beta", 10.0)] {
+        env.write_quota_cache(
+            account,
+            &format!(
+                r#"{{"fetched_at_unix":4102444800,"ttl_secs":30,"body":{{"kind":"ok",
+                "five_hour":{{"percent_left":{left},"reset_at_unix":4102448400}},
+                "weekly":{{"percent_left":{left},"reset_at_unix":4103053200}}}}}}"#
+            ),
+        );
+    }
+    let selected = codex_home(&env, &["exec", "hi"]);
+    assert_ne!(selected, owner_dir(&env), "the control must not hit beta");
+    assert!(!selected.to_string_lossy().contains("/beta/"));
+    env
+}
+
+fn owner_dir(env: &TestEnv) -> PathBuf {
+    env.named_group_dir("beta", "own")
+}
+
+fn cmd(env: &TestEnv, args: &[&str]) -> assert_cmd::Command {
+    let mut cmd = env.cmd();
+    cmd.env("CODEX_SESSION_GROUP", "cur").args(args);
+    cmd
+}
+
+/// `CODEX_HOME` of the dry run of a codex command.
+fn codex_home(env: &TestEnv, args: &[&str]) -> PathBuf {
+    let mut full = vec!["--dry-run", "--"];
+    full.extend(args);
+    let assert = cmd(env, &full).assert().success();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let home = stdout
+        .lines()
+        .find_map(|line| line.trim().split_once("CODEX_HOME=").map(|(_, home)| home))
+        .unwrap();
+    PathBuf::from(home)
+}
+
+#[track_caller]
+fn assert_owner(env: &TestEnv, args: &[&str]) {
+    assert_eq!(codex_home(env, args), owner_dir(env), "command: {args:?}");
+}
+
+/// Exit 75, with no start of the child. Returns stderr.
+#[track_caller]
+fn assert_refused(env: &TestEnv, args: &[&str]) -> String {
+    let mut full = vec!["--"];
+    full.extend(args);
+    let assert = cmd(env, &full).assert().failure().code(75);
+    assert!(!env.argv_file.exists(), "the child started for {args:?}");
+    String::from_utf8(assert.get_output().stderr.clone()).unwrap()
+}
+
+/// Run the command with the stub child and return the argv that it got.
+fn child_argv(env: &TestEnv, args: &[&str]) -> Vec<String> {
+    let mut full = vec!["--"];
+    full.extend(args);
+    cmd(env, &full).assert().success();
+    env.argv()
+}
+
+fn write_file(path: &std::path::Path, contents: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+}
+
+fn add_rollout(env: &TestEnv, account: &str, group: &str, id: &str, cwd: &str) {
+    write_file(
+        &env.named_group_dir(account, group).join(format!(
+            "sessions/2026/12/20/rollout-2026-12-20T10-00-00-{id}.jsonl"
+        )),
+        &format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"{cwd}\"}}}}\n"
+        ),
+    );
+}
+
+fn rename(env: &TestEnv, account: &str, group: &str, id: &str, name: &str) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(
+            env.named_group_dir(account, group)
+                .join("session_index.jsonl"),
+        )
+        .unwrap();
+    writeln!(
+        file,
+        "{{\"id\":\"{id}\",\"thread_name\":\"{name}\",\"updated_at\":\"2026-12-20T10:00:00Z\"}}"
+    )
+    .unwrap();
+}
+
+/// An environment with the conversation `ID` in `beta/own`.
+fn env_with_conversation() -> TestEnv {
+    let env = new_env();
+    add_rollout(&env, "beta", "own", ID, "/elsewhere");
+    env
+}
+
+fn env_with_name() -> TestEnv {
+    let env = env_with_conversation();
+    rename(&env, "beta", "own", ID, NAME);
+    env
+}
+
+#[test]
+fn queue_thread_routes_to_owner() {
+    let env = env_with_conversation();
+    let attached = format!("--thread={ID}");
+    assert_owner(&env, &["queue", &attached, "--message=x"]);
+    assert_owner(&env, &["queue", "--message=x", &attached]);
+    assert_owner(&env, &["queue", "--thread", ID, "--message", "x"]);
+    assert_owner(&env, &["queue", "--message", "x", "--thread", ID]);
+}
+
+#[test]
+fn fork_exec_fork_archive_unarchive_delete_route_to_owner() {
+    let env = env_with_conversation();
+    for args in [
+        &["fork", ID][..],
+        &["exec", "fork", ID],
+        &["archive", ID],
+        &["unarchive", ID],
+        &["delete", ID],
+        &["delete", "--force", ID],
+    ] {
+        assert_owner(&env, args);
+    }
+}
+
+#[test]
+fn resume_with_options_before_the_id_routes_to_owner() {
+    let env = env_with_conversation();
+    for args in [
+        &["resume", "-m", "x", ID][..],
+        &["exec", "resume", "--json", ID],
+        &["e", "resume", ID],
+        &["-m", "x", "resume", ID],
+    ] {
+        assert_owner(&env, args);
+    }
+}
+
+#[test]
+fn migrate_rollouts_routes_to_owner() {
+    let env = env_with_conversation();
+    add_rollout(&env, "beta", "own", OTHER_ID, "/elsewhere");
+    assert_owner(&env, &["migrate-rollouts", "--thread", ID]);
+    assert_owner(
+        &env,
+        &[
+            "migrate-rollouts",
+            &format!("--thread={ID}"),
+            "--thread",
+            OTHER_ID,
+        ],
+    );
+}
+
+#[test]
+fn migrate_rollouts_with_two_owners_fails() {
+    let env = env_with_conversation();
+    add_rollout(&env, "beta", "second", OTHER_ID, "/elsewhere");
+    let stderr = assert_refused(
+        &env,
+        &["migrate-rollouts", "--thread", ID, "--thread", OTHER_ID],
+    );
+    assert!(stderr.contains("the conversations have different owners"));
+    assert!(stderr.contains(&format!("{ID} (account beta, group own)")));
+    assert!(stderr.contains(&format!("{OTHER_ID} (account beta, group second)")));
+}
+
+#[test]
+fn unknown_id_fails_and_starts_no_child() {
+    let env = env_with_conversation();
+    for args in [
+        &["resume", UNKNOWN_ID][..],
+        &["resume", "-m", "x", UNKNOWN_ID],
+        &["exec", "resume", UNKNOWN_ID],
+        &["e", "resume", UNKNOWN_ID],
+        &["fork", UNKNOWN_ID],
+        &["exec", "fork", UNKNOWN_ID],
+        &["queue", "--thread", UNKNOWN_ID, "--message", "x"],
+        &["archive", UNKNOWN_ID],
+        &["unarchive", UNKNOWN_ID],
+        &["delete", UNKNOWN_ID],
+        &["delete", "--force", UNKNOWN_ID],
+        &["migrate-rollouts", "--thread", UNKNOWN_ID],
+        &["migrate-rollouts", "--thread", ID, "--thread", UNKNOWN_ID],
+    ] {
+        let stderr = assert_refused(&env, args);
+        assert!(
+            stderr.contains(&format!("no conversation `{UNKNOWN_ID}`")),
+            "command: {args:?}, stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn name_routes_to_owner() {
+    let env = env_with_name();
+    for args in [
+        &["resume", NAME][..],
+        &["exec", "resume", NAME],
+        &["fork", NAME],
+        &["exec", "fork", NAME],
+        &["queue", "--thread", NAME, "--message", "x"],
+        &["archive", NAME],
+        &["unarchive", NAME],
+        &["delete", NAME],
+        &["delete", "--force", NAME],
+    ] {
+        assert_owner(&env, args);
+    }
+}
+
+#[test]
+fn renamed_conversation_uses_the_last_name() {
+    let env = env_with_name();
+    rename(&env, "beta", "own", ID, "new-talk");
+    assert_owner(&env, &["resume", "new-talk"]);
+    let stderr = assert_refused(&env, &["resume", NAME]);
+    assert!(stderr.contains("no conversation `my-talk`"));
+    assert!(stderr.contains("a name is known only after a rename"));
+}
+
+#[test]
+fn ambiguous_name_lists_the_ids() {
+    let env = env_with_name();
+    add_rollout(&env, "alpha", "own", OTHER_ID, "/elsewhere");
+    rename(&env, "alpha", "own", OTHER_ID, NAME);
+    for args in [&["resume", NAME][..], &["queue", "--thread", NAME]] {
+        let stderr = assert_refused(&env, args);
+        assert!(stderr.contains("conversation name `my-talk` is ambiguous"));
+        assert!(stderr.contains(&format!("{ID} (account beta, group own)")));
+        assert!(stderr.contains(&format!("{OTHER_ID} (account alpha, group own)")));
+    }
+    // An id stays exact.
+    assert_owner(&env, &["resume", ID]);
+}
+
+#[test]
+fn name_is_replaced_by_its_id_for_resume_and_fork() {
+    let env = env_with_name();
+    for (args, expected) in [
+        (
+            &["resume", "-m", "x", NAME][..],
+            &["resume", "-m", "x", ID][..],
+        ),
+        (
+            &["exec", "resume", NAME, "hi"],
+            &["exec", "resume", ID, "hi"],
+        ),
+        (&["fork", NAME], &["fork", ID]),
+        (&["exec", "fork", NAME, "hi"], &["exec", "fork", ID, "hi"]),
+        (&["queue", "--thread", NAME], &["queue", "--thread", NAME]),
+        (&["archive", NAME], &["archive", NAME]),
+        (&["unarchive", NAME], &["unarchive", NAME]),
+        (&["delete", NAME], &["delete", NAME]),
+        (&["delete", "--force", NAME], &["delete", "--force", NAME]),
+    ] {
+        assert_eq!(child_argv(&env, args), expected);
+        assert_owner(&env, args);
+    }
+}
+
+#[test]
+fn exec_resume_name_routes_from_another_directory() {
+    let env = env_with_name();
+    let here = env.tmp.path().join("here");
+    std::fs::create_dir_all(&here).unwrap();
+    cmd(&env, &["exec", "resume", NAME, "hi"])
+        .current_dir(&here)
+        .assert()
+        .success();
+    assert_eq!(env.argv(), ["exec", "resume", ID, "hi"]);
+    assert!(owner_dir(&env).join("config.toml").exists());
+}
+
+#[test]
+fn archived_and_compressed_rollouts_are_found() {
+    let env = new_env();
+    let owner = owner_dir(&env);
+    write_file(
+        &owner.join(format!(
+            "archived_sessions/rollout-2026-12-20T10-00-00-{ID}.jsonl"
+        )),
+        "{}\n",
+    );
+    write_file(
+        &owner.join(format!(
+            "sessions/2026/12/20/rollout-2026-12-20T10-00-00-{OTHER_ID}.jsonl.zst"
+        )),
+        "",
+    );
+    assert_owner(&env, &["unarchive", ID]);
+    assert_owner(&env, &["resume", ID]);
+    assert_owner(&env, &["resume", OTHER_ID]);
+}
+
+#[test]
+fn resume_of_archived_conversation_keeps_the_answer_of_codex() {
+    let env = new_env();
+    write_file(
+        &owner_dir(&env).join(format!(
+            "archived_sessions/rollout-2026-12-20T10-00-00-{ID}.jsonl"
+        )),
+        "{}\n",
+    );
+    let child = env.make_fake_codex_in_dir(
+        "archived",
+        "#!/usr/bin/env bash\n[ \"$1\" = --version ] && exit 0\n\
+        echo 'Error: thread/resume failed: session is archived. (code -32600)' >&2\nexit 1\n",
+    );
+    let assert = cmd(&env, &["exec", "resume", ID])
+        .env("CODEX_SESSION_CHILD_BIN", child.join("codex"))
+        .assert()
+        .failure()
+        .code(1);
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("session is archived"));
+    assert!(!stderr.contains("sandbox mismatch"));
+}
+
+#[test]
+fn fork_last_uses_the_index() {
+    let env = env_with_conversation();
+    let line = |id: &str, group: &str| {
+        format!(
+            "{{\"thread-id\":\"{id}\",\"account\":\"beta\",\"group-id\":\"{group}\",\
+            \"cwd\":\"/\",\"created-at\":\"2026-12-20T10:00:00Z\"}}\n"
+        )
+    };
+    let index = env.state_session_root().join("thread-index.jsonl");
+    write_file(&index, &(line(OTHER_ID, "cur") + &line(ID, "own")));
+
+    assert_eq!(child_argv(&env, &["fork", "--last"]), ["fork", OTHER_ID]);
+    assert_eq!(
+        codex_home(&env, &["fork", "--last"]),
+        env.named_group_dir("beta", "cur")
+    );
+    assert_owner(&env, &["fork", "--last", "--all-groups"]);
+}
+
+#[test]
+fn delete_ignores_cooldown_of_owner() {
+    let env = env_with_conversation();
+    write_file(
+        &env.named_account_root("beta").join("cooldown.json"),
+        r#"{"reset_at_unix":4102448400,"reason":"429 detected",
+        "last_429_at_unix":4102448340,"snippet_truncated":"HTTP 429"}"#,
+    );
+    assert_owner(&env, &["delete", ID]);
+    // The control: a command that starts a turn is blocked.
+    let stderr = assert_refused(&env, &["fork", ID]);
+    assert!(stderr.contains("resume blocked"));
+}
+
+#[test]
+fn only_a_resume_records_the_owner() {
+    // `--last` takes the last entry, so a deleted conversation must not be it.
+    let env = env_with_conversation();
+    let index = env.state_session_root().join("thread-index.jsonl");
+    child_argv(&env, &["delete", ID]);
+    assert!(!index.exists());
+    child_argv(&env, &["resume", ID]);
+    assert!(std::fs::read_to_string(index).unwrap().contains(ID));
+}
+
+#[test]
+fn remote_keeps_the_selected_account() {
+    let env = env_with_conversation();
+    let selected = codex_home(&env, &["exec", "hi"]);
+    for args in [
+        &["resume", "--remote", "host", ID][..],
+        &["--remote=host", "fork", UNKNOWN_ID],
+        &["queue", "--thread", ID, "--remote", "host"],
+    ] {
+        assert_eq!(codex_home(&env, args), selected, "command: {args:?}");
+    }
+}
+
+#[test]
+fn pickers_keep_the_selected_account() {
+    let env = env_with_conversation();
+    let selected = codex_home(&env, &["exec", "hi"]);
+    for args in [
+        &["resume"][..],
+        &["fork"],
+        &["fork", "--all"],
+        &["agents"],
+        &["migrate-rollouts"],
+    ] {
+        assert_eq!(codex_home(&env, args), selected, "command: {args:?}");
+    }
+}

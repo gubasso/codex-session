@@ -12,14 +12,19 @@ A group folder stays for seven days after its last activity. The clean-up then
 deletes the folder with all its conversations, and nothing can restore them.
 
 - All conversations of a group stay as long as the youngest one.
-- While a session runs, its group folder stays, even if the session is idle for
-  weeks.
-- This protection ends when codex-session ends, also if the Codex process lives on
-  after a crash or a kill. From then on, only activity or a listening server keeps
-  the folder.
+- While codex-session runs a session and holds its lock, the group folder stays,
+  even if the session is idle for weeks.
 - While a background server of Codex listens for the group, the folder stays.
 - If codex-session cannot tell whether a folder is in use, it keeps the folder and
   logs a warning.
+
+In three cases a session runs without the lock. Then only activity or a listening
+server keeps the folder, and the clean-up can delete it after seven days with no
+write:
+
+- Only codex-session was killed, and the Codex process lives on.
+- A version of codex-session from before the lock started the session.
+- codex-session logged a warning at the start that it cannot take the lock.
 
 If you resume a conversation after the seven days, the start of that command
 deletes it first. To keep a conversation for longer, copy its rollout file out of

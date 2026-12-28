@@ -17,6 +17,40 @@ pub(crate) struct RolloutOwner {
     pub(crate) archived: bool,
 }
 
+/// The first path that a scan could not read. A conversation that the scan does
+/// not find then possibly still exists there.
+#[derive(Debug, Default)]
+pub(crate) struct Unreadable(pub(crate) Option<(Utf8PathBuf, std::io::Error)>);
+
+impl Unreadable {
+    /// A missing path holds no conversation, and neither does a file in the
+    /// place of a folder.
+    fn note(&mut self, path: &Utf8Path, err: std::io::Error) {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        if matches!(err.kind(), NotFound | NotADirectory) {
+            return;
+        }
+        tracing::warn!(op = "rollout_scan.read", path = %path, err = %err);
+        self.0.get_or_insert_with(|| (path.to_owned(), err));
+    }
+
+    fn read_dir(&mut self, dir: &Utf8Path) -> Vec<std::fs::DirEntry> {
+        let mut found = Vec::new();
+        match std::fs::read_dir(dir.as_std_path()) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => found.push(entry),
+                        Err(err) => self.note(dir, err),
+                    }
+                }
+            }
+            Err(err) => self.note(dir, err),
+        }
+        found
+    }
+}
+
 const MAX_FALLBACK_FILES: usize = 64;
 const MAX_FALLBACK_BYTES: usize = 16 * 1024;
 
@@ -24,15 +58,21 @@ pub(crate) fn find_owner(
     root: &Utf8Path,
     account_ids: &[AccountId],
     thread_id: &str,
+    unreadable: &mut Unreadable,
 ) -> Option<RolloutOwner> {
     // The content-fallback budget is shared across the whole walk so a large
     // multi-account/multi-group tree cannot multiply the scan cost.
     let mut fallback_budget = MAX_FALLBACK_FILES;
     for account in account_ids {
-        for group_id in group_ids(root, account) {
-            if let Some(owner) =
-                scan_group(root, account, &group_id, thread_id, &mut fallback_budget)
-            {
+        for group_id in group_ids(root, account, unreadable) {
+            if let Some(owner) = scan_group(
+                root,
+                account,
+                &group_id,
+                thread_id,
+                &mut fallback_budget,
+                unreadable,
+            ) {
                 return Some(owner);
             }
         }
@@ -40,23 +80,11 @@ pub(crate) fn find_owner(
     None
 }
 
-fn group_ids(root: &Utf8Path, account: &AccountId) -> Vec<String> {
+fn group_ids(root: &Utf8Path, account: &AccountId, unreadable: &mut Unreadable) -> Vec<String> {
     let groups_dir = root.join("accounts").join(account.as_str()).join("groups");
-    let entries = match std::fs::read_dir(groups_dir.as_std_path()) {
-        Ok(entries) => entries,
-        Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::debug!(
-                    op = "rollout_scan.read_groups",
-                    account = %account,
-                    err = %err
-                );
-            }
-            return Vec::new();
-        }
-    };
-    entries
-        .flatten()
+    unreadable
+        .read_dir(&groups_dir)
+        .into_iter()
         .filter_map(|entry| entry.file_name().into_string().ok())
         .collect()
 }
@@ -67,9 +95,17 @@ pub(crate) fn find_in_group(
     account: &AccountId,
     group_id: &str,
     thread_id: &str,
+    unreadable: &mut Unreadable,
 ) -> Option<RolloutOwner> {
     let mut fallback_budget = MAX_FALLBACK_FILES;
-    scan_group(root, account, group_id, thread_id, &mut fallback_budget)
+    scan_group(
+        root,
+        account,
+        group_id,
+        thread_id,
+        &mut fallback_budget,
+        unreadable,
+    )
 }
 
 fn scan_group(
@@ -78,11 +114,12 @@ fn scan_group(
     group_id: &str,
     thread_id: &str,
     fallback_budget: &mut usize,
+    unreadable: &mut Unreadable,
 ) -> Option<RolloutOwner> {
     let session_dir = group_dir(root, account, group_id);
     // Active rollouts stand in date folders, archived ones directly in theirs.
     for (folder, depth, archived) in [("sessions", 3, false), ("archived_sessions", 0, true)] {
-        let found = walk(&session_dir.join(folder), depth, &mut |path| {
+        let found = walk(&session_dir.join(folder), depth, unreadable, &mut |path| {
             is_rollout_of(path, thread_id, fallback_budget)
         });
         if let Some(rollout_path) = found {
@@ -109,23 +146,15 @@ fn group_dir(root: &Utf8Path, account: &AccountId, group_id: &str) -> Utf8PathBu
 fn walk(
     dir: &Utf8Path,
     depth: usize,
+    unreadable: &mut Unreadable,
     matches: &mut impl FnMut(&Utf8Path) -> bool,
 ) -> Option<Utf8PathBuf> {
-    let entries = match std::fs::read_dir(dir.as_std_path()) {
-        Ok(entries) => entries,
-        Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::debug!(op = "rollout_scan.read_dir", path = %dir, err = %err);
-            }
-            return None;
-        }
-    };
-    for entry in entries.flatten() {
+    for entry in unreadable.read_dir(dir) {
         let Ok(path) = Utf8PathBuf::try_from(entry.path()) else {
             continue;
         };
         if depth > 0 {
-            if let Some(found) = walk(&path, depth - 1, matches) {
+            if let Some(found) = walk(&path, depth - 1, unreadable, matches) {
                 return Some(found);
             }
         } else if matches(&path) {
@@ -204,12 +233,13 @@ pub(crate) fn find_by_name(
     root: &Utf8Path,
     account_ids: &[AccountId],
     name: &str,
+    unreadable: &mut Unreadable,
 ) -> Vec<NamedThread> {
     let mut found: Vec<NamedThread> = Vec::new();
     for account in account_ids {
-        for group_id in group_ids(root, account) {
+        for group_id in group_ids(root, account, unreadable) {
             let index = group_dir(root, account, &group_id).join("session_index.jsonl");
-            for thread_id in ids_with_name(&index, name) {
+            for thread_id in ids_with_name(&index, name, unreadable) {
                 let thread = NamedThread {
                     thread_id,
                     account: account.clone(),
@@ -233,10 +263,17 @@ pub(crate) fn find_by_name(
 }
 
 fn has_rollout(root: &Utf8Path, thread: &NamedThread) -> bool {
-    find_in_group(root, &thread.account, &thread.group_id, &thread.thread_id).is_some()
+    find_in_group(
+        root,
+        &thread.account,
+        &thread.group_id,
+        &thread.thread_id,
+        &mut Unreadable::default(),
+    )
+    .is_some()
 }
 
-fn ids_with_name(index: &Utf8Path, name: &str) -> Vec<String> {
+fn ids_with_name(index: &Utf8Path, name: &str, unreadable: &mut Unreadable) -> Vec<String> {
     #[derive(serde::Deserialize)]
     struct Line {
         id: String,
@@ -246,9 +283,7 @@ fn ids_with_name(index: &Utf8Path, name: &str) -> Vec<String> {
     let bytes = match std::fs::read(index.as_std_path()) {
         Ok(bytes) => bytes,
         Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(op = "rollout_scan.read_names", path = %index, err = %err);
-            }
+            unreadable.note(index, err);
             return Vec::new();
         }
     };
@@ -288,6 +323,14 @@ fn file_contains_thread_id(path: &Utf8Path, thread_id: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn find_owner(root: &Utf8Path, accounts: &[AccountId], id: &str) -> Option<RolloutOwner> {
+        super::find_owner(root, accounts, id, &mut Unreadable::default())
+    }
+
+    fn find_by_name(root: &Utf8Path, accounts: &[AccountId], name: &str) -> Vec<NamedThread> {
+        super::find_by_name(root, accounts, name, &mut Unreadable::default())
+    }
 
     fn utf8(path: std::path::PathBuf) -> Utf8PathBuf {
         Utf8PathBuf::try_from(path).unwrap()
@@ -361,13 +404,16 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_or_malformed_dirs_are_skipped() {
+    fn malformed_dirs_are_skipped() {
         let tmp = tempfile::tempdir().unwrap();
         let root = utf8(tmp.path().to_path_buf());
         let bad = root.join("accounts/work/groups/stable/sessions/2026/06");
         std::fs::create_dir_all(bad.as_std_path()).unwrap();
         std::fs::write(bad.join("03").as_std_path(), "not a dir").unwrap();
-        assert!(find_owner(&root, &["work".parse().unwrap()], "missing").is_none());
+        let mut unreadable = Unreadable::default();
+        let accounts = ["work".parse().unwrap()];
+        assert!(super::find_owner(&root, &accounts, "missing", &mut unreadable).is_none());
+        assert!(unreadable.0.is_none(), "a stray file hides no conversation");
     }
 
     #[test]
@@ -422,8 +468,26 @@ mod tests {
             "{}\n",
         );
         let account: AccountId = "work".parse().unwrap();
-        assert!(find_in_group(&root, &account, "stable", "owned").is_some());
-        assert!(find_in_group(&root, &account, "other", "owned").is_none());
+        assert!(
+            find_in_group(
+                &root,
+                &account,
+                "stable",
+                "owned",
+                &mut Unreadable::default()
+            )
+            .is_some()
+        );
+        assert!(
+            find_in_group(
+                &root,
+                &account,
+                "other",
+                "owned",
+                &mut Unreadable::default()
+            )
+            .is_none()
+        );
     }
 
     const ID: &str = "019e8e4f-8428-70d3-8f18-d263b73f739d";

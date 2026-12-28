@@ -578,8 +578,9 @@ fn account_error_detail(err: &crate::services::account::AccountError) -> ErrorDe
         } => resume_blocked_detail(thread_id, owner, others),
         AccountError::ResumeOwnerMissing {
             conversation,
+            gone,
             recent,
-        } => resume_owner_missing_detail(conversation, recent),
+        } => resume_owner_missing_detail(conversation, *gone, recent),
         AccountError::ConversationAmbiguous { name, matches } => {
             let mut why_line = "each of these conversations has the name:".to_owned();
             append_conversation_block(&mut why_line, matches);
@@ -703,9 +704,15 @@ fn resume_blocked_detail(
 
 fn resume_owner_missing_detail(
     conversation: &str,
+    gone: bool,
     recent: &[crate::services::account::error::ThreadCandidate],
 ) -> ErrorDetail {
-    let mut why_line = "no registered account has a conversation with this id or name".to_owned();
+    let mut why_line = if gone {
+        "the conversation is no longer on disk"
+    } else {
+        "no registered account has a conversation with this id or name"
+    }
+    .to_owned();
     append_thread_candidates_block(&mut why_line, recent);
     ErrorDetail {
         what: format!("account: no conversation `{conversation}`"),
@@ -953,6 +960,12 @@ fn error_hint(err: &AppError) -> Option<Cow<'static, str>> {
             // because some other account happens to be cooling down.
             Some(account_report_hint(std::slice::from_ref(&owner)))
         }
+        AppError::Account(crate::services::account::AccountError::ResumeOwnerMissing {
+            gone: true,
+            ..
+        }) => Some(Cow::Borrowed(
+            "pass the id of another conversation, or start a new one with `codex-session exec …`",
+        )),
         AppError::Account(crate::services::account::AccountError::ResumeOwnerMissing {
             ..
         }) => Some(Cow::Borrowed(
@@ -1433,6 +1446,7 @@ mod tests {
     fn account_resume_owner_missing_maps_to_tempfail() {
         let err = AppError::Account(crate::services::account::AccountError::ResumeOwnerMissing {
             conversation: "thread-1".to_owned(),
+            gone: false,
             recent: vec![crate::services::account::error::ThreadCandidate {
                 thread_id: "known-1".to_owned(),
                 account: "work".to_owned(),

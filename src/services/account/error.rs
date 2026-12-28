@@ -127,6 +127,8 @@ pub(crate) enum AccountError {
     ResumeOwnerMissing {
         /// The id or the name that the command gave.
         conversation: String,
+        /// The thread index names it, but no rollout of it exists.
+        gone: bool,
         recent: Vec<ThreadCandidate>,
     },
 

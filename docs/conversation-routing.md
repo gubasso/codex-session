@@ -26,7 +26,14 @@ The tables describe the commands of codex-cli 0.167.0.
 | `migrate-rollouts --thread <id>`, `--thread=<id>`, repeatable          | owner, if all ids have the same owner. Else an error |
 | `resume <id>` of an archived conversation                              | owner, and Codex answers                             |
 
-An unknown id gives exit code 75 in every row, and Codex does not start.
+An unknown id gives exit code 75 in every row, and Codex does not start. The same
+applies to a conversation that a clean-up or a deletion removed, also if the thread
+index of codex-session still names it.
+
+If codex-session finds no owner and cannot read one of the folders that it
+searched, the command fails with exit code 74 and prints the path. The
+conversation possibly still exists there. So exit code 75 means "unknown or gone",
+and 74 means "cannot be read". Codex starts in neither case.
 
 ## Commands with a name
 
@@ -77,8 +84,8 @@ task.
 With `--last`, the first argument is the prompt and not a conversation. The
 wrapper puts the id of the last conversation directly after `resume` or `fork`.
 The index holds only the conversations of `exec --json` and the ones that a resume
-added. After a deletion of the last indexed conversation, `--last` fails until a
-new one is indexed.
+added. If the last indexed conversation is no longer on disk, `--last` fails with
+exit code 75 until a new one is indexed.
 
 `--all-groups` is an option of codex-session and works only with `--last` or
 `--all`. With an id or a name, Codex gets the option and refuses it.

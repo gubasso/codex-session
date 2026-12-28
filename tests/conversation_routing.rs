@@ -116,6 +116,23 @@ fn rename(env: &TestEnv, account: &str, group: &str, id: &str, name: &str) {
     .unwrap();
 }
 
+/// Write the thread index. Each entry is an id and a group of `beta`.
+fn write_index(env: &TestEnv, entries: &[(&str, &str)]) {
+    let lines: Vec<_> = entries
+        .iter()
+        .map(|(id, group)| {
+            format!(
+                "{{\"thread-id\":\"{id}\",\"account\":\"beta\",\"group-id\":\"{group}\",\
+                \"cwd\":\"/\",\"created-at\":\"2026-12-20T10:00:00Z\"}}\n"
+            )
+        })
+        .collect();
+    write_file(
+        &env.state_session_root().join("thread-index.jsonl"),
+        &lines.concat(),
+    );
+}
+
 /// An environment with the conversation `ID` in `beta/own`.
 fn env_with_conversation() -> TestEnv {
     let env = new_env();
@@ -410,14 +427,8 @@ fn resume_of_archived_conversation_keeps_the_answer_of_codex() {
 #[test]
 fn fork_last_uses_the_index() {
     let env = env_with_conversation();
-    let line = |id: &str, group: &str| {
-        format!(
-            "{{\"thread-id\":\"{id}\",\"account\":\"beta\",\"group-id\":\"{group}\",\
-            \"cwd\":\"/\",\"created-at\":\"2026-12-20T10:00:00Z\"}}\n"
-        )
-    };
-    let index = env.state_session_root().join("thread-index.jsonl");
-    write_file(&index, &(line(OTHER_ID, "cur") + &line(ID, "own")));
+    add_rollout(&env, "beta", "cur", OTHER_ID, "/elsewhere");
+    write_index(&env, &[(OTHER_ID, "cur"), (ID, "own")]);
 
     assert_eq!(child_argv(&env, &["fork", "--last"]), ["fork", OTHER_ID]);
     assert_eq!(
@@ -425,6 +436,124 @@ fn fork_last_uses_the_index() {
         env.named_group_dir("beta", "cur")
     );
     assert_owner(&env, &["fork", "--last", "--all-groups"]);
+}
+
+#[test]
+fn stale_index_entry_fails_and_starts_no_child() {
+    let env = new_env();
+    write_index(&env, &[(ID, "own"), (ID, "cur")]);
+    for args in [
+        &["resume", ID][..],
+        &["exec", "resume", ID],
+        &["fork", ID],
+        &["exec", "fork", ID],
+        &["queue", "--thread", ID, "--message", "x"],
+        &["archive", ID],
+        &["unarchive", ID],
+        &["delete", ID],
+        &["delete", "--force", ID],
+        &["migrate-rollouts", "--thread", ID],
+        &["resume", "--last"],
+        &["exec", "resume", "--last"],
+        &["resume", "--last", "--all-groups"],
+        &["resume", "--all"],
+        &["fork", "--last"],
+    ] {
+        let stderr = assert_refused(&env, args);
+        assert!(
+            stderr.contains(&format!("no conversation `{ID}`"))
+                && stderr.contains("the conversation is no longer on disk"),
+            "command: {args:?}, stderr: {stderr}"
+        );
+    }
+    assert!(!env.named_group_dir("beta", "own").exists());
+}
+
+/// Run the commands while nobody can read `path`. Each one fails with exit 74,
+/// names the path, and starts no child.
+#[track_caller]
+fn assert_unreadable(env: &TestEnv, path: &std::path::Path, commands: &[&[&str]]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let set_mode = |mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for args in commands {
+        set_mode(0o000);
+        let output = cmd(env, &["--"]).args(*args).output().unwrap();
+        set_mode(0o700);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(74), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(path.to_str().unwrap()),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("no longer on disk"), "{args:?}: {stderr}");
+        assert!(!env.argv_file.exists(), "the child started for {args:?}");
+    }
+}
+
+#[test]
+fn unreadable_folder_is_no_proof_that_a_conversation_is_gone() {
+    let env = env_with_name();
+    write_index(&env, &[(ID, "own"), (ID, "cur"), (ID, "own")]);
+    let day = owner_dir(&env).join("sessions/2026/12/20");
+    assert_unreadable(
+        &env,
+        &day,
+        &[
+            &["resume", ID],
+            &["queue", "--thread", ID],
+            &["delete", ID],
+            &["resume", "--last", "--all-groups"],
+        ],
+    );
+    // The folder of another group counts too, also with no index entry.
+    let other = env.named_group_dir("alpha", "other").join("sessions");
+    std::fs::create_dir_all(&other).unwrap();
+    assert_unreadable(
+        &env,
+        &other,
+        &[&["fork", UNKNOWN_ID], &["resume", "a-name"]],
+    );
+    let names = owner_dir(&env).join("session_index.jsonl");
+    assert_unreadable(&env, &names, &[&["resume", NAME]]);
+}
+
+#[test]
+fn unreadable_folder_does_not_hide_another_owner() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = env_with_conversation();
+    let other = env.named_group_dir("alpha", "other").join("sessions");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_owner(&env, &["resume", ID]);
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn stale_index_entry_does_not_hide_the_owner() {
+    let env = env_with_conversation();
+    write_index(&env, &[(ID, "removed")]);
+    assert_owner(&env, &["resume", ID]);
+    assert_owner(&env, &["queue", "--thread", ID]);
+}
+
+#[test]
+fn indexed_archived_and_compressed_rollouts_count() {
+    let env = new_env();
+    let name = "rollout-2026-12-20T10-00-00";
+    let owner = owner_dir(&env);
+    write_file(
+        &owner.join(format!("archived_sessions/{name}-{ID}.jsonl")),
+        "{}\n",
+    );
+    write_file(
+        &owner.join(format!("sessions/2026/12/20/{name}-{OTHER_ID}.jsonl.zst")),
+        "",
+    );
+    write_index(&env, &[(ID, "own"), (OTHER_ID, "own")]);
+    assert_owner(&env, &["unarchive", ID]);
+    assert_owner(&env, &["resume", OTHER_ID]);
 }
 
 #[test]

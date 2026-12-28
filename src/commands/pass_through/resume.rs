@@ -75,6 +75,26 @@ impl Owner {
         })
     }
 
+    /// A clean-up or a deletion can leave an index entry with no conversation.
+    /// Codex creates the rollout before it ends, and the wrapper writes the entry
+    /// after that, so a live conversation always passes.
+    fn has_rollout(
+        &self,
+        root: Option<&camino::Utf8Path>,
+        unreadable: &mut rollout_scan::Unreadable,
+    ) -> bool {
+        root.is_some_and(|root| {
+            rollout_scan::find_in_group(
+                root,
+                &self.resolved.id,
+                &self.group_id,
+                &self.thread_id,
+                unreadable,
+            )
+            .is_some()
+        })
+    }
+
     fn as_match(&self) -> ConversationMatch {
         ConversationMatch {
             thread_id: self.thread_id.clone(),
@@ -99,14 +119,22 @@ fn find_owner(
         conversation
     };
     let state_dir = &ctx.config.paths.state_dir;
-    if let Some(entry) = thread_index::lookup(state_dir, conversation)? {
-        return Owner::from_index(entry);
-    }
+    let root = session_root(ctx)?;
+    let mut unreadable = rollout_scan::Unreadable::default();
+    let indexed = thread_index::lookup(state_dir, conversation)?
+        .map(Owner::from_index)
+        .transpose()?;
+    let indexed = match indexed {
+        Some(owner) if owner.has_rollout(root.as_deref(), &mut unreadable) => return Ok(owner),
+        stale => stale,
+    };
 
-    if let Some(root) = session_root(ctx)? {
-        let registry = crate::services::account::registry::Registry::from_config(&ctx.config);
+    let registry = crate::services::account::registry::Registry::from_config(&ctx.config);
+    if let Some(root) = root {
         let accounts: Vec<_> = registry.list()?.into_iter().map(|entry| entry.id).collect();
-        if let Some(owner) = rollout_scan::find_owner(&root, &accounts, conversation) {
+        if let Some(owner) =
+            rollout_scan::find_owner(&root, &accounts, conversation, &mut unreadable)
+        {
             tracing::info!(
                 op = "resume.resolve",
                 thread_id = %conversation,
@@ -119,14 +147,32 @@ fn find_owner(
             return Owner::from_scan(owner.account, owner.group_id, conversation.to_owned());
         }
         if !rollout_scan::is_uuid(conversation)
-            && let Some(owner) = find_named_owner(ctx, &root, &accounts, conversation)?
+            && let Some(owner) =
+                find_named_owner(ctx, &root, &accounts, conversation, &mut unreadable)?
         {
             return Ok(owner);
         }
     }
 
-    let recent = thread_index::recent_entries(state_dir, 5)?
+    if let Some(owner) = &indexed {
+        registry.expect_account_dir(&owner.resolved.id)?;
+    }
+    Err(owner_missing(ctx, conversation, indexed.is_some(), unreadable)?.into())
+}
+
+fn owner_missing(
+    ctx: &crate::context::AppContext,
+    conversation: &str,
+    gone: bool,
+    unreadable: rollout_scan::Unreadable,
+) -> Result<AccountError, crate::error::AppError> {
+    // The conversation is possibly there, so do not call it unknown or gone.
+    if let Some((path, source)) = unreadable.0 {
+        return Ok(AccountError::RegistryIo { path, source });
+    }
+    let recent = thread_index::recent_entries(&ctx.config.paths.state_dir, 5)?
         .into_iter()
+        .filter(|entry| entry.thread_id != conversation)
         .map(|entry| crate::services::account::error::ThreadCandidate {
             thread_id: entry.thread_id,
             account: entry.account,
@@ -134,11 +180,11 @@ fn find_owner(
             created_at: entry.created_at,
         })
         .collect();
-    Err(AccountError::ResumeOwnerMissing {
+    Ok(AccountError::ResumeOwnerMissing {
         conversation: conversation.to_owned(),
+        gone,
         recent,
-    }
-    .into())
+    })
 }
 
 fn find_named_owner(
@@ -146,8 +192,9 @@ fn find_named_owner(
     root: &camino::Utf8Path,
     accounts: &[AccountId],
     name: &str,
+    unreadable: &mut rollout_scan::Unreadable,
 ) -> Result<Option<Owner>, crate::error::AppError> {
-    let mut matches = rollout_scan::find_by_name(root, accounts, name);
+    let mut matches = rollout_scan::find_by_name(root, accounts, name, unreadable);
     if matches.len() > 1 {
         return Err(AccountError::ConversationAmbiguous {
             name: name.to_owned(),
@@ -239,10 +286,18 @@ fn find_last_owner(
             crate::services::account::error::ResumeIndexScope::CurrentGroup,
         )
     };
-    entry.map_or_else(
-        || Err(AccountError::ResumeIndexEmpty { scope }.into()),
-        Owner::from_index,
-    )
+    let Some(entry) = entry else {
+        return Err(AccountError::ResumeIndexEmpty { scope }.into());
+    };
+    let owner = Owner::from_index(entry)?;
+    crate::services::account::registry::Registry::from_config(&ctx.config)
+        .expect_account_dir(&owner.resolved.id)?;
+    let mut unreadable = rollout_scan::Unreadable::default();
+    if owner.has_rollout(session_root(ctx)?.as_deref(), &mut unreadable) {
+        Ok(owner)
+    } else {
+        Err(owner_missing(ctx, &owner.thread_id, true, unreadable)?.into())
+    }
 }
 
 /// Run a command in the account and the group of the conversation it names.
@@ -473,7 +528,13 @@ fn resume_blocked_from_live_rate_limit(
         }
         crate::services::account::failover::Category::NoRolloutFound => {
             let rollout = session_root(ctx)?.and_then(|root| {
-                rollout_scan::find_in_group(&root, &resolved.id, group_id, thread_id)
+                rollout_scan::find_in_group(
+                    &root,
+                    &resolved.id,
+                    group_id,
+                    thread_id,
+                    &mut rollout_scan::Unreadable::default(),
+                )
             });
             // Codex refuses an archived conversation and says how to restore it.
             if rollout.as_ref().is_some_and(|rollout| rollout.archived) {

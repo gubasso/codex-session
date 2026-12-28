@@ -6,6 +6,7 @@
 pub(crate) mod cleanup;
 pub(crate) mod dir;
 pub(crate) mod group_id;
+mod lease;
 pub(crate) mod meta;
 pub(crate) mod rollout_scan;
 pub(crate) mod thread_index;

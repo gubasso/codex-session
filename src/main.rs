@@ -94,7 +94,7 @@ async fn main() -> ExitCode {
     let accounts_root = state_root.join("accounts");
     crate::services::session::cleanup::prune_stale_sessions_all_accounts(
         &accounts_root,
-        std::time::Duration::from_secs(7 * 24 * 3600),
+        crate::services::session::cleanup::MAX_IDLE,
     );
     match commands::dispatch::run(Arc::clone(&ctx), cli).await {
         Ok(code) => ExitCode::from(code),

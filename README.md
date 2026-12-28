@@ -47,8 +47,7 @@ Any verb not owned by the wrapper is forwarded verbatim to `codex`.
 ### Conversations
 
 A command that names a conversation by its id or by the name of a rename runs in
-the account and the group that own
-it, whichever account is selected:
+the account and the group that own it, whichever account is selected:
 
 ```bash
 codex-session resume <SESSION_ID>             # resume by id

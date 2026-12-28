@@ -60,6 +60,7 @@ pub(crate) fn run_once(
     let result = run_child(ctx, invocation, session, effective_capture);
     sync_group_auth_to_seed(ctx, account, &session_dir.path);
     persist_trust(&session_config, &cache_config, baseline_projects.as_ref());
+    crate::services::hook_trust::collect(&session_dir.path, &ctx.config.paths.state_dir);
 
     if json_mode
         && let Ok((_, stdout_buf, _)) = &result
@@ -132,6 +133,10 @@ pub(super) fn prepare_invocation(
     let config_recipe = ctx.config.config_recipe.active.clone();
     materialize_account_auth_seed(ctx, account, &session_dir.path)?;
 
+    let hook_state = crate::services::hook_trust::collect_before_compose(
+        &session_dir.path,
+        &ctx.config.paths.state_dir,
+    );
     let (env, baseline_projects) = if let Some(recipe_name) = config_recipe.as_deref() {
         let composition = crate::services::config_recipe::compose(
             recipe_name,
@@ -148,6 +153,7 @@ pub(super) fn prepare_invocation(
         crate::services::config_recipe::write_stock_session_artifacts(&session_dir.path)?;
         (std::collections::BTreeMap::new(), None)
     };
+    hook_state.restore();
 
     let meta = crate::services::session::meta::SessionMeta::new(
         config_recipe.as_deref(),

@@ -199,18 +199,20 @@ considers `exec --json` runs.
 
 ### Resume routing
 
-When the wrapper detects a resume intent (`exec resume <ID>`,
-`exec resume --last`, `resume --last`, `resume --all`), it:
+Each command that names a conversation runs in the account and the group of
+that conversation. [Conversation routing](./conversation-routing.md) lists the
+commands and the rules. The wrapper:
 
-1. Looks up the thread ID in the index (by exact ID for `ById`, by
-   most-recent-in-group for `--last`, by most-recent-any for
-   `--last --all-groups` or `resume --all`).
-2. If found, resolves the account **and original group-id** from the
-   index entry (source: `ThreadIndex`), sets `CODEX_HOME` to the
-   indexed group's session directory, and rewrites `--last`/`--all` to
-   the concrete thread ID before forwarding to codex.
-3. If not found, falls back to normal account resolution and forwards
-   the original argv (stripping wrapper-only `--all-groups` flag).
+1. Looks up the conversation in the index: the exact ID, the last entry of the
+   group for `--last`, or the last entry of all groups for
+   `--last --all-groups` and `resume --all`.
+2. If the index has no entry for an ID or a name, searches the rollouts of all
+   registered accounts for the ID, then the session names for the name.
+3. If it finds the owner, sets `CODEX_HOME` to the folder of that account
+   **and that group**. It puts the thread ID in the place of `--last` or
+   `--all`.
+4. If it finds no owner, fails with exit code 75 before codex starts. It never
+   falls back to the normal account choice.
 
 ### Wrapper-specific flags
 

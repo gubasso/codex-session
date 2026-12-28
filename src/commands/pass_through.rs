@@ -15,7 +15,7 @@ mod resume;
 pub(crate) use launch::run_once;
 
 use launch::prepare_invocation;
-use resume::{detect_resume, run_resume};
+use resume::run_resume;
 
 /// Pairs the shared child-PID slot with the once-installed signal-forwarding
 /// guard. Created once per wrapper invocation by the entry point and reused
@@ -53,8 +53,9 @@ pub(crate) fn run(
         _ => {}
     }
 
-    if let Some(intent) = detect_resume(argv) {
-        return run_resume(ctx, argv, &intent);
+    let target = crate::cli::conversation::target(argv);
+    if target != crate::cli::conversation::Target::None {
+        return run_resume(ctx, argv, &target);
     }
 
     let outcome = crate::services::account::gate::ensure(ctx)?;

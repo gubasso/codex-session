@@ -5,7 +5,7 @@ behaves, used as the source of truth for any change in `codex-session` that
 depends on codex's config, auth, trust, or process semantics. Don't guess —
 consult or update this file.
 
-- **Last verified:** 2026-11-12
+- **Last verified:** 2026-12-28
 - **Codex version SoT:** `codex-session --version` (prints child binary path + version).
 - **Maintenance:** if this file looks stale (codex has released several
   versions since `Last verified`), re-run the **Re-verification recipe**
@@ -26,7 +26,7 @@ grep -R "trust_level" /tmp/codex-trust-probe
 The trust entry should land in `/tmp/codex-trust-probe/config.toml` under a
 `[projects."<canonical-cwd>"]` table. If it doesn't, F1/F2 below have
 shifted and the trust-sync wiring in `src/services/trust_sync.rs` (and the
-session-config diff source in `src/commands/pass_through.rs`) needs to be
+session-config diff source in `src/commands/pass_through/launch.rs`) needs to be
 updated to match.
 
 ## F1 — Trust write target
@@ -39,7 +39,7 @@ hard-coded fallback to `~/.codex/config.toml` in the write path.
   [docs: local-config](https://developers.openai.com/codex/local-config/),
   [issue #15433 — "Separate project trust state from `~/.codex/config.toml`"](https://github.com/openai/codex/issues/15433).
 - **Implementation note:** `codex-session` spawns codex with
-  `CODEX_HOME=<session-dir>` (`src/commands/pass_through.rs`), so codex's
+  `CODEX_HOME=<session-dir>` (`src/commands/pass_through/launch.rs`), so codex's
   trust writes land in `<session-dir>/config.toml`. The post-flight
   trust sync reads that path and merges new entries into the
   machine-local cache layer.
@@ -184,7 +184,7 @@ not abort the session on a write error.
 - **Implementation note:** `codex-session`'s trust_sync parser is AST-based
   via the `toml` crate; it tolerates `toml_edit`-flavored output without
   caring about whitespace, comments, or table-style differences. The
-  caller in `src/commands/pass_through.rs::persist_trust` also
+  caller in `src/commands/pass_through/launch.rs::persist_trust` also
   log-and-swallows, matching upstream's contract.
 
 ## F8 — Stale path hazard
@@ -364,7 +364,8 @@ it returns `refresh_token_reused`.
 
 Session transcripts are stored as date-sharded JSONL rollout files under
 `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`. A separate
-`$CODEX_HOME/session_index.jsonl` indexes sessions for the picker.
+`$CODEX_HOME/session_index.jsonl` holds the names that a rename gave to
+sessions. It is not a list of all sessions (see F20).
 `CODEX_HOME` fully scopes session storage (see F6); there are no
 cross-`CODEX_HOME` lookups.
 
@@ -491,9 +492,9 @@ naming the owner and proceeds pinned to it rather than forwarding a resume
 that both layers would reject.
 
 - **Sources:** Investigation 2026-05-29 (this repo:
-  `src/commands/pass_through.rs:434-586` `resolve_resume_account`,
-  `src/commands/pass_through.rs:587-667` `run_resume`,
-  `src/services/session/thread_index.rs:83-89` `lookup`; cross-refs F6, F14, F15),
+  `resolve_resume_account` and `run_resume` in
+  `src/commands/pass_through/resume.rs`, `lookup` in
+  `src/services/session/thread_index.rs`; cross-refs F6, F14, F15),
   [issue #20004 — "Preserve local history visibility/continuation across providers/accounts"](https://github.com/openai/codex/issues/20004),
   [issue #15494 — "Switching model_provider hides existing local sessions from resume/fork/history"](https://github.com/openai/codex/issues/15494),
   [docs: features](https://developers.openai.com/codex/cli/features),
@@ -539,12 +540,144 @@ always read to EOF before the turn starts.
   with `No prompt provided via stdin`. The read blocks no run that codex itself
   does not block, because codex reads the same stdin to EOF.
 
+## F19 — Hook trust
+
+Codex runs a hook of a user, a project, or a plugin only after the user trusted
+it, or with the flag `--dangerously-bypass-hook-trust`. It writes the decision to
+`$CODEX_HOME/config.toml`:
+
+```toml
+[hooks.state."<source>:<event>:<group index>:<handler index>"]
+enabled = false
+trusted_hash = "sha256:..."
+trusted_content_hash = "..."
+```
+
+- The key names the place of the hook. For a hook in `config.toml` of
+  `CODEX_HOME`, the source is the absolute path of that file. So the key changes
+  with `CODEX_HOME`, and an example is
+  `<CODEX_HOME>/config.toml:session_start:0:0`.
+- A profile file is a source of its own. Its hooks have keys that start with
+  `<CODEX_HOME>/<name>.config.toml`, and a key of `config.toml` does not cover
+  them.
+- `enabled = false` disables the hook. The trust stays beside it.
+- `trusted_hash` covers the event, the matcher, and the handler. It covers no
+  path, so it stays valid when only the path in the key changes.
+- `trusted_content_hash` covers the contents of a plugin. Codex writes it only
+  for a hook of a plugin.
+- With no `trusted_hash`, the hook is `untrusted`. With another hash, it is
+  `modified`. Codex runs neither.
+- Codex reads the state only from the user layers and the session flags. The
+  user layers are `config.toml` and the selected profile file. A later layer wins
+  field by field. A state in a project layer has no effect.
+- An entry of a plugin with `trusted_hash` and no `trusted_content_hash` is an old
+  form. Codex then takes the current contents of the plugin as the approved ones,
+  and records them in `$CODEX_HOME/.hook-trust/`. In a new `CODEX_HOME`, this
+  accepts plugin contents that the user never approved.
+
+- **Sources:** Experiments with codex-cli 0.167.0 on 2026-12-28, through the
+  requests `hooks/list` and `config/batchWrite` of `codex app-server`.
+  [docs: hooks](https://learn.chatgpt.com/docs/hooks).
+  `hook_key` in [`hooks/src/lib.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/hooks/src/lib.rs),
+  `hook_hash` and `hook_trust_status` in [`hooks/src/engine/discovery.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/hooks/src/engine/discovery.rs),
+  `hook_states_from_stack` in [`hooks/src/config_rules.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/hooks/src/config_rules.rs),
+  `migrate_legacy_trust` in [`hooks/src/engine/plugin_trust.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/hooks/src/engine/plugin_trust.rs),
+  `HookStateToml` in [`config/src/hook_config.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/config/src/hook_config.rs),
+  `write_hook_trusts` in [`tui/src/hooks_rpc.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/tui/src/hooks_rpc.rs).
+- **Implementation note:** The composer writes `config.toml` anew at each start, so a
+  hook state that Codex wrote there lasts only if the wrapper carries it. The
+  wrapper must never carry `trusted_hash` of a plugin without
+  `trusted_content_hash`.
+
+## F20 — Commands that name a conversation
+
+These commands of codex-cli 0.167.0 take a conversation:
+
+| Command                          | Takes                                           |
+| -------------------------------- | ----------------------------------------------- |
+| `resume [SESSION_ID]`            | id or name, or `--last`                         |
+| `exec resume [SESSION_ID]`       | id or name, or `--last`                         |
+| `fork [SESSION_ID]`              | id or name, or `--last`                         |
+| `exec fork <SESSION_ID>`         | id or name                                      |
+| `queue --thread <THREAD>`        | id or name                                      |
+| `archive <SESSION>`              | id or name of an active conversation            |
+| `unarchive <SESSION>`            | id or name of an archived conversation          |
+| `delete <SESSION>`               | id or name. With `--force`, only an id          |
+| `migrate-rollouts --thread <ID>` | id, repeatable. Without the option, all of them |
+
+`e` is an alias of `exec`. `apply` and `cloud` take the id of a cloud task, not of
+a conversation.
+
+Each command looks only in its own `CODEX_HOME`. For a conversation of another
+`CODEX_HOME`, `queue`, `archive`, and `delete` exit with code 1.
+`migrate-rollouts` exits with code 0 and reports `Scanned 0 rollout(s)`, so a wrong
+`CODEX_HOME` looks like a success.
+
+A text that parses as a UUID is an id. Any other text is a name, and the lookup
+depends on the command:
+
+- `resume`, `fork`, `queue`, `archive`, `unarchive`, and `delete` compare the name
+  with the label of each conversation. The label is the name that a rename gave,
+  or the first message if there is none. Two matches give the error
+  `Multiple sessions match`.
+- `exec resume` and `exec fork` take the first match and give no such error. They
+  look at the titles in the database first, and at `session_index.jsonl` after
+  that. Without `--all`, `exec resume` accepts only a conversation of the current
+  working directory. In one experiment, the index gave the name to one
+  conversation, and `exec resume <name>` resumed a newer one whose first message
+  was that name.
+
+These files of `CODEX_HOME` matter for a lookup from outside:
+
+- `session_index.jsonl` gets one line with `id`, `thread_name`, and `updated_at` at
+  each rename. The last line of an id holds its current name. A conversation that
+  nobody renamed is possibly not in the file.
+- `archived_sessions/` holds the rollouts of archived conversations. Unlike
+  `sessions/`, it has no date folders.
+- Codex can compress a rollout that nobody used for a while from
+  `rollout-*.jsonl` to `rollout-*.jsonl.zst`, and it reads both forms.
+
+- **Sources:** `codex <command> --help` of codex-cli 0.167.0 and experiments with
+  it, both on 2026-12-28.
+  `lookup` and `display_label` in [`tui/src/named_session_lookup.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/tui/src/named_session_lookup.rs),
+  `lookup_session_target_with_app_server` in [`tui/src/lib.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/tui/src/lib.rs),
+  `resolve_session_target` in [`tui/src/session_archive_commands.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/tui/src/session_archive_commands.rs),
+  `run_session_queue_action_with_app_server` in [`tui/src/session_queue_commands.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/tui/src/session_queue_commands.rs),
+  `resolve_resume_thread_id` in [`exec/src/lib.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/exec/src/lib.rs),
+  `append_thread_name` in [`rollout/src/session_index.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/rollout/src/session_index.rs),
+  `spawn_rollout_compression_worker` in [`rollout/src/compression.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/rollout/src/compression.rs).
+- **Implementation note:** The wrapper must choose the `CODEX_HOME` of the owner
+  before it starts any of these commands. `exec resume` and `exec fork` can pick
+  another conversation for a name, so an id is the safe form for them.
+
+## F21 — Activity in `CODEX_HOME`
+
+The time of change of the `CODEX_HOME` folder does not show that a conversation is
+in use. A turn, an injected item, and a rename each change the rollout, the
+index, or the databases, and none of them renews the time of the folder. The
+rollout files and the direct entries of `CODEX_HOME` show the last activity.
+
+A background server of Codex can outlive the command that started it. Its control
+socket is `$CODEX_HOME/app-server-control/app-server-control.sock`. On Unix, that
+path is a symbolic link to the real socket, which stands in a protected folder
+outside `CODEX_HOME`. A connection to the path follows the link and shows whether a
+server listens.
+
+- **Sources:** Experiments with codex-cli 0.167.0 on 2026-12-28: the time of the
+  folder was set back before each step and compared after it. The facts on the
+  socket come from the source code only.
+  `app_server_control_socket_path` in [`app-server-transport/src/transport/mod.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/app-server-transport/src/transport/mod.rs),
+  `bind_private_daemon_socket` in [`app-server-transport/src/transport/unix_socket.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/app-server-transport/src/transport/unix_socket.rs).
+- **Implementation note:** A clean-up of group folders must not take the time of the
+  folder as the last activity.
+
 ## Sources (full list)
 
 - Docs: <https://developers.openai.com/codex/local-config/>,
   <https://developers.openai.com/codex/config-reference>,
   <https://developers.openai.com/codex/cli/features>,
-  <https://developers.openai.com/codex/noninteractive>
+  <https://developers.openai.com/codex/noninteractive>,
+  <https://learn.chatgpt.com/docs/hooks>
 - Issues: [#3947](https://github.com/openai/codex/issues/3947),
   [#4407](https://github.com/openai/codex/issues/4407),
   [#4432](https://github.com/openai/codex/issues/4432),

@@ -47,7 +47,7 @@ pub(crate) fn run_once(
     let prepared = prepare_invocation(ctx, argv, resolved, group_id_override)?;
 
     let cache_config = cache_config_target(ctx);
-    let session_config = prepared.session_dir.join("config.toml");
+    let session_config = prepared.session_dir.path.join("config.toml");
     let PreparedInvocation {
         mut invocation,
         session_dir,
@@ -58,7 +58,7 @@ pub(crate) fn run_once(
 
     invocation.stdin = stdin_replay.cloned();
     let result = run_child(ctx, invocation, session, effective_capture);
-    sync_group_auth_to_seed(ctx, account, &session_dir);
+    sync_group_auth_to_seed(ctx, account, &session_dir.path);
     persist_trust(&session_config, &cache_config, baseline_projects.as_ref());
 
     if json_mode
@@ -89,7 +89,7 @@ pub(crate) fn run_once(
 
 pub(super) struct PreparedInvocation {
     pub(super) invocation: ChildInvocation,
-    session_dir: camino::Utf8PathBuf,
+    session_dir: crate::services::session::dir::SessionDir,
     baseline_projects: Option<toml::Table>,
     group_id: String,
     cwd: camino::Utf8PathBuf,
@@ -130,7 +130,7 @@ pub(super) fn prepare_invocation(
     let session_dir = crate::services::session::dir::session_dir(&root.path, account, &group_id)?;
     let cwd = current_cwd()?;
     let config_recipe = ctx.config.config_recipe.active.clone();
-    materialize_account_auth_seed(ctx, account, &session_dir)?;
+    materialize_account_auth_seed(ctx, account, &session_dir.path)?;
 
     let (env, baseline_projects) = if let Some(recipe_name) = config_recipe.as_deref() {
         let composition = crate::services::config_recipe::compose(
@@ -142,10 +142,10 @@ pub(super) fn prepare_invocation(
                 cache_config: cache_config_path(ctx),
             },
         )?;
-        crate::services::config_recipe::write_session_artifacts(&composition, &session_dir)?;
+        crate::services::config_recipe::write_session_artifacts(&composition, &session_dir.path)?;
         (composition.env, composition.baseline_projects)
     } else {
-        crate::services::config_recipe::write_stock_session_artifacts(&session_dir)?;
+        crate::services::config_recipe::write_stock_session_artifacts(&session_dir.path)?;
         (std::collections::BTreeMap::new(), None)
     };
 
@@ -156,12 +156,12 @@ pub(super) fn prepare_invocation(
         account.as_str(),
         crate::services::account::resolver::source_label(resolved.source),
     );
-    crate::services::session::meta::write(&session_dir, &meta)?;
+    crate::services::session::meta::write(&session_dir.path, &meta)?;
 
     let mut child_env = ChildEnv::scrubbed_default();
     child_env
         .set
-        .push(("CODEX_HOME".to_owned(), session_dir.clone().into()));
+        .push(("CODEX_HOME".to_owned(), session_dir.path.clone().into()));
     for (key, value) in env {
         if key.starts_with("CODEX_SESSION_") {
             return Err(crate::config::ConfigError::EnvKeyInvalid {

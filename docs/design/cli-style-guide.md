@@ -296,7 +296,7 @@ Supported output formats per command:
 ### `version` and Global `--version`
 
 ```text
-codex-session 0.2.0
+codex-session 0.3.0
 codex /usr/local/bin/codex 1.0.2
 account:         cwnt (source: auto)
 ```

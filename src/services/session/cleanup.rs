@@ -27,6 +27,7 @@ const CONTROL_SOCKET: &str = "app-server-control/app-server-control.sock";
 #[derive(Debug, Clone, Copy)]
 enum Verdict {
     NotAFolder,
+    AlreadyGone,
     SessionRuns,
     RecentActivity,
     ServerListens,
@@ -70,7 +71,9 @@ fn prune_group(
     path: &std::path::Path,
     max_age: Duration,
 ) -> anyhow::Result<Verdict> {
-    let metadata = std::fs::symlink_metadata(path)?;
+    let Some(metadata) = metadata_if_present(path)? else {
+        return Ok(Verdict::AlreadyGone);
+    };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Ok(Verdict::NotAFolder);
     }
@@ -89,7 +92,12 @@ fn prune_group(
     let Some(_lease) = super::lease::try_acquire_exclusive(account_dir, group)? else {
         return Ok(Verdict::SessionRuns);
     };
-    if has_recent_activity(group_dir, max_age)? {
+    // Again, because before the lock a session can have come and gone, or
+    // another clean-up can have removed the folder.
+    let Some(metadata) = metadata_if_present(path)? else {
+        return Ok(Verdict::AlreadyGone);
+    };
+    if is_recent(&metadata, max_age)? || has_recent_activity(group_dir, max_age)? {
         return Ok(Verdict::RecentActivity);
     }
     if control_socket_listens(group_dir)? {
@@ -99,13 +107,17 @@ fn prune_group(
     Ok(Verdict::Removed)
 }
 
-/// True when the group folder, a direct entry of it, or anything below its
+fn metadata_if_present(path: &std::path::Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// True when a direct entry of the group folder or anything below its
 /// rollout folders changed within `max_age`. Follows no symbolic link.
 fn has_recent_activity(group_dir: &Utf8Path, max_age: Duration) -> std::io::Result<bool> {
-    // Again, because a session can have come and gone before the lock.
-    if is_recent(&std::fs::symlink_metadata(group_dir)?, max_age)? {
-        return Ok(true);
-    }
     let mut pending = Vec::new();
     for entry in std::fs::read_dir(group_dir)? {
         let entry = entry?;

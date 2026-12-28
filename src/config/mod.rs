@@ -9,7 +9,7 @@ pub(crate) mod error;
 
 pub(crate) use error::{ConfigError, ManifestYamlError};
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use clap::ValueEnum;
 use figment::{Figment, providers::Format as _};
 use serde::{Deserialize, Serialize};
@@ -296,7 +296,8 @@ impl Config {
         let mut config = Self::defaults()?;
         let explicit = cli.config_file.clone();
         let user = if explicit.is_none() {
-            user_config_path()?
+            let path = user_config_path()?;
+            (!is_absent(&path)).then_some(path)
         } else {
             None
         };
@@ -342,11 +343,39 @@ pub(crate) fn resolve_home_dir() -> Result<Utf8PathBuf, ConfigError> {
 }
 
 fn apply_file_layer(config: &mut Config, path: &Utf8PathBuf) -> Result<(), ConfigError> {
+    make_sure_readable(path)?;
     let parsed = Figment::from(figment::providers::Toml::file_exact(path.as_std_path()))
         .extract::<FileConfig>()
         .map_err(|source| map_figment_file_error(path, source))?;
     apply_file_config(config, parsed);
     Ok(())
+}
+
+/// Fail when `path` is not a regular file that opens. If the file vanishes or
+/// fails after this test, figment reports the failed read as an error too.
+fn make_sure_readable(path: &Utf8PathBuf) -> Result<(), ConfigError> {
+    use std::io::{Error, ErrorKind};
+
+    std::fs::metadata(path)
+        .and_then(|metadata| {
+            // Not opened, because a named pipe blocks until somebody writes.
+            if metadata.is_file() {
+                std::fs::File::open(path).map(drop)
+            } else {
+                Err(Error::other("the path is not a regular file"))
+            }
+        })
+        .map_err(|source| ConfigError::Unreadable {
+            path: path.clone(),
+            source: if source.kind() == ErrorKind::NotFound {
+                Error::new(
+                    ErrorKind::NotFound,
+                    "a symbolic link on this path points to nothing, or the file vanished",
+                )
+            } else {
+                source
+            },
+        })
 }
 
 fn apply_file_config(config: &mut Config, layer: FileConfig) {
@@ -543,19 +572,36 @@ fn apply_cli_overrides(config: &mut Config, cli: &CliValueOverrides) {
     }
 }
 
-fn user_config_path() -> Result<Option<Utf8PathBuf>, ConfigError> {
+fn user_config_path() -> Result<Utf8PathBuf, ConfigError> {
     let Some(dirs) = directories::ProjectDirs::from("", "", "codex-session") else {
         return Err(ConfigError::NoXdg);
     };
-    let path = Utf8PathBuf::try_from(dirs.config_dir().join("config.toml"))?;
-    Ok(path.is_file().then_some(path))
+    Ok(Utf8PathBuf::try_from(
+        dirs.config_dir().join("config.toml"),
+    )?)
+}
+
+/// True only when nothing has the name `path`. A symbolic link that points to
+/// nothing, as the file itself or as a folder above it, does not count as
+/// absent, and neither does a path that cannot be examined.
+fn is_absent(path: &Utf8Path) -> bool {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => return ancestor != path && ancestor.is_dir(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn find_project_config(start: std::path::PathBuf) -> Result<Option<Utf8PathBuf>, ConfigError> {
     let mut here = start;
     loop {
         let candidate = here.join(".codex-session").join("config.toml");
-        if candidate.is_file() {
+        // Anything with this name counts, so that a link that points to nothing
+        // is an error and not a missing file.
+        if std::fs::symlink_metadata(&candidate).is_ok() {
             return Utf8PathBuf::try_from(candidate)
                 .map(Some)
                 .map_err(Into::into);

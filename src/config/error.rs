@@ -17,6 +17,7 @@ impl ConfigError {
             Self::Parse { .. } => "config-parse",
             Self::UnknownKey { .. } => "config-unknown-key",
             Self::ExplicitConfigMissing(_) => "config-explicit-missing",
+            Self::Unreadable { .. } => "config-unreadable",
             Self::NonUtf8Path(_) => "config-non-utf8-path",
             Self::Io(_) => "config-io",
             Self::EnvParse { .. } => "config-env-parse",
@@ -72,6 +73,16 @@ pub(crate) enum ConfigError {
     /// The explicit `--config` file was missing.
     #[error("config: explicit config file does not exist: {0}")]
     ExplicitConfigMissing(camino::Utf8PathBuf),
+
+    /// A config file exists but cannot be read.
+    #[error("config: cannot read the configuration file {path}")]
+    Unreadable {
+        /// Path of the file.
+        path: camino::Utf8PathBuf,
+        /// Why the read failed.
+        #[source]
+        source: std::io::Error,
+    },
 
     /// A required path was not valid UTF-8.
     #[error("config: non-utf8 path")]

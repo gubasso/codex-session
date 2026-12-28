@@ -439,6 +439,10 @@ fn config_error_detail(err: &crate::config::ConfigError) -> ErrorDetail {
             why_line: "the file referenced by --config or CODEX_SESSION_CONFIG was not found"
                 .to_owned(),
         },
+        ConfigError::Unreadable { source, .. } => ErrorDetail {
+            what: "config: cannot read the configuration file".to_owned(),
+            why_line: source.to_string(),
+        },
         ConfigError::NonUtf8Path(source) => ErrorDetail {
             what: "config: non-utf8 path".to_owned(),
             why_line: source.to_string(),
@@ -881,6 +885,7 @@ fn error_path(err: &AppError) -> Option<String> {
             ConfigError::Parse { path, .. }
             | ConfigError::UnknownKey { path, .. }
             | ConfigError::ExplicitConfigMissing(path)
+            | ConfigError::Unreadable { path, .. }
             | ConfigError::ConfigRecipeNotFound { path, .. }
             | ConfigError::ManifestParse { path, .. }
             | ConfigError::ManifestSchema { path, .. }
@@ -1094,6 +1099,9 @@ const fn static_error_hint(err: &AppError) -> Option<&'static str> {
         }
         AppError::Config(ConfigError::ExplicitConfigMissing(_)) => {
             Some("pass --config PATH to an existing file or remove the override")
+        }
+        AppError::Config(ConfigError::Unreadable { .. }) => {
+            Some("repair the file, its permissions, or the symbolic link that leads to it")
         }
         AppError::Config(ConfigError::ConfigRecipeNotFound { .. }) => {
             Some("run `codex-session config-recipe list` to inspect available config recipes")

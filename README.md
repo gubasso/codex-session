@@ -44,20 +44,24 @@ codex-session doctor                                 # full setup validation
 
 Any verb not owned by the wrapper is forwarded verbatim to `codex`.
 
-### Thread resume
+### Conversations
 
-Resume a previous `exec --json` session, routing to the correct account
-automatically:
+A command that names a conversation by its id or by the name of a rename runs in
+the account and the group that own
+it, whichever account is selected:
 
 ```bash
-codex-session exec resume <SESSION_ID>       # resume by ID
-codex-session exec resume --last             # most recent in current terminal group
-codex-session exec resume --last --all-groups # most recent across all groups
-codex-session resume --last                  # wrapper intercepts for cross-account routing
+codex-session resume <SESSION_ID>             # resume by id
+codex-session exec resume my-talk             # resume by the name of a rename
+codex-session queue --thread=<SESSION_ID> --message="next step"
+codex-session exec resume --last              # last one of the current group
+codex-session exec resume --last --all-groups # last one of all groups
 ```
 
-The wrapper resolves account and group from its thread index when
-possible, then falls back to normal account resolution.
+If the conversation is unknown, or if several conversations have the name, the
+command fails with exit code 75 and Codex does not start.
+[`docs/conversation-routing.md`](./docs/conversation-routing.md) lists each
+command and where it runs.
 
 ## Filesystem layout
 
@@ -80,16 +84,25 @@ $XDG_CACHE_HOME/codex-session/
 $XDG_STATE_HOME/codex-session/
   state/last-account                    LRU pointer (plain text)
   thread-index.jsonl                    cross-account session resume index (JSONL)
+  hook-state.toml                       your decisions on hooks, for every account
   accounts/<account>/
     auth.json                           account seed (auth source of truth)
     cooldown.json                       failover cooldown state
+    locks/<group-id>.lock               held while a session of the group runs
     groups/<group-id>/
       auth.json                         session copy (synced back on exit)
       config.toml                       composed codex base config (no profile keys)
       <name>.config.toml                emitted per-profile sibling files
       .codex-session-compose.json       composition metadata
+      .codex-session-hook-state.toml    hook decisions at the last start
+      .codex-session-hook-pending.toml  hook decisions that are not stored yet
+      .codex-session-hook-pending.toml.broken  such a file that could not be read
       session-meta.json                 session metadata
 ```
+
+A clean-up deletes a group folder, with its conversations, seven days after its
+last activity. It keeps the folder of a running session. See
+[`docs/session-lifetime.md`](./docs/session-lifetime.md).
 
 ConfigRecipe manifests list an ordered `config-layers:` array. Each layer is
 parsed from `configs/<name>.toml`, deep-merged in order, stripped of its
@@ -129,6 +142,9 @@ layered on top, never instead of:
   Users pass it on the CLI and it flows to codex unchanged. Wrapper-owned
   health probes (e.g. heartbeat in `account health`) may pass `--profile ping`
   internally; see `docs/upstream-codex.md` §F6b for details.
+- The wrapper adds your stored decisions on hooks to the emitted `config.toml`, as
+  the `[hooks.state]` tables that Codex itself writes. A value of a recipe layer or
+  a profile file wins. See [`docs/hook-trust.md`](./docs/hook-trust.md).
 
 If you want a layer to apply only when a specific profile is active, put it
 under `profiles/<name>.config.toml`. If you want it to apply
@@ -184,20 +200,20 @@ Reference: <https://developers.openai.com/codex/skills>
 
 ## Exit codes
 
-| Code  | Meaning                                     |
-| ----- | ------------------------------------------- |
-| `0`   | Success                                     |
-| `64`  | Usage / clap parse failure                  |
-| `65`  | Data error                                  |
-| `66`  | Missing required input                      |
-| `69`  | Service unavailable                         |
-| `70`  | Internal software error                     |
-| `74`  | Generic I/O failure or exec handoff failure |
-| `75`  | Auth failure / all accounts exhausted       |
-| `77`  | Permission denied                           |
-| `78`  | Configuration error                         |
-| `126` | Child resolved but is not executable        |
-| `127` | Child not found                             |
+| Code  | Meaning                                                                                                            |
+| ----- | ------------------------------------------------------------------------------------------------------------------ |
+| `0`   | Success                                                                                                            |
+| `64`  | Usage / clap parse failure                                                                                         |
+| `65`  | Data error                                                                                                         |
+| `66`  | Missing required input                                                                                             |
+| `69`  | Service unavailable                                                                                                |
+| `70`  | Internal software error                                                                                            |
+| `74`  | Generic I/O failure or exec handoff failure                                                                        |
+| `75`  | Auth failure / all accounts exhausted, or a conversation that is unknown, ambiguous, or spread over several owners |
+| `77`  | Permission denied                                                                                                  |
+| `78`  | Configuration error                                                                                                |
+| `126` | Child resolved but is not executable                                                                               |
+| `127` | Child not found                                                                                                    |
 
 Exit codes are a stable user-facing contract (SoT: `src/error.rs`). Child
 exit codes are passed through as-is.

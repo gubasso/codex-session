@@ -36,7 +36,7 @@ pub(crate) fn run(
 ) -> Result<(), crate::error::AppError> {
     let session = ctx.session()?;
     let group_id = session.group_id.as_str().to_owned();
-    let session_dir = session.dir.clone();
+    let session_dir = session.dir.path.clone();
     let cwd = current_cwd()?;
 
     let config_recipe = args

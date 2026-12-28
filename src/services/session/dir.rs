@@ -50,11 +50,20 @@ pub(crate) fn resolve_session_root(
     })
 }
 
+/// The group folder of a session, which is the `CODEX_HOME` of its child.
+///
+/// The owner keeps the value until the child ended and the work after it is
+/// done. The type is not `Clone`, so that a session has exactly one owner.
+#[derive(Debug)]
+pub(crate) struct SessionDir {
+    pub(crate) path: Utf8PathBuf,
+}
+
 pub(crate) fn session_dir(
     root: &Utf8Path,
     account: &crate::services::account::AccountId,
     group_id: &str,
-) -> Result<Utf8PathBuf, crate::config::ConfigError> {
+) -> Result<SessionDir, crate::config::ConfigError> {
     let accounts = root.join("accounts");
     secure_dir(&accounts)?;
     let account_dir = accounts.join(account.as_str());
@@ -63,7 +72,7 @@ pub(crate) fn session_dir(
     secure_dir(&groups)?;
     let group = groups.join(group_id);
     secure_dir(&group)?;
-    Ok(group)
+    Ok(SessionDir { path: group })
 }
 
 /// Result of a non-mutating session-root inspection.

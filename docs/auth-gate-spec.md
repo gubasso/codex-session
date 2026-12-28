@@ -404,7 +404,7 @@ which account is being handled and keeps the seed in sync.
 
 ## 6. Auth sync after child exit
 
-**Source file:** `pass_through::sync_group_auth_to_seed()`
+**Source file:** `sync_group_auth_to_seed()` in `src/commands/pass_through/launch.rs`
 
 After every child process (TUI) exit, the wrapper compares the session
 group copy (`$CODEX_HOME/auth.json`) with the account seed

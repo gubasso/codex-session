@@ -110,7 +110,7 @@ pub(crate) struct SessionContext {
     pub(crate) account: crate::services::account::AccountId,
     #[allow(dead_code)]
     pub(crate) account_source: crate::services::account::resolver::AccountResolutionSource,
-    pub(crate) dir: Utf8PathBuf,
+    pub(crate) dir: crate::services::session::dir::SessionDir,
     pub(crate) group_id: crate::services::session::group_id::GroupId,
     #[allow(dead_code)]
     pub(crate) group_id_source: crate::services::session::group_id::GroupIdSource,

@@ -14,6 +14,9 @@ deletes the folder with all its conversations, and nothing can restore them.
 - All conversations of a group stay as long as the youngest one.
 - While a session runs, its group folder stays, even if the session is idle for
   weeks.
+- This protection ends when codex-session ends, also if the Codex process lives on
+  after a crash or a kill. From then on, only activity or a listening server keeps
+  the folder.
 - While a background server of Codex listens for the group, the folder stays.
 - If codex-session cannot tell whether a folder is in use, it keeps the folder and
   logs a warning.
@@ -34,16 +37,23 @@ Each change that Codex or codex-session makes to one of these counts:
 So a new message, a resume, a rename, and a queued message each start the seven
 days again. If you only read a file, the seven days continue.
 
+Only the time of change of a file or folder counts. If you restore a group folder
+from a backup with its old times, for example with `cp -a`, the next start can
+delete it. Run `touch` on the restored group folder before you start codex-session.
+
 ## When the clean-up runs
 
 Each start of codex-session runs the clean-up for every account, before the
 command itself. This includes `codex-session version`, `codex-session --version`,
-and a start with `--dry-run`. Only `codex-session completion`, the help, and a
-command line that codex-session refuses do not start it.
+and a start with `--dry-run`. It also includes each command that goes to Codex, such
+as `codex-session exec --help` or a command that codex-session does not know.
+
+`codex-session completion` and the help of codex-session itself, such as
+`codex-session --help`, do not start the clean-up.
 
 ## The lock files
 
-A running session holds a lock on `<state>/accounts/<account>/locks/<group>.lock`.
+While codex-session runs a session, it holds a lock on `<state>/accounts/<account>/locks/<group>.lock`.
 The operating system releases the lock when codex-session ends, also after a crash.
 The files are empty and stay after the clean-up. Do not delete them while a session
 runs: the clean-up then no longer sees that session.

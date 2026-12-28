@@ -31,6 +31,10 @@ these cases:
 - The contents of a plugin changed.
 - The trust of a plugin hook has no hash of the plugin contents. This is an old
   form, and `codex-session` does not carry it.
+- Two sessions were open at the same time, and the other one changed a stored
+  decision first. Then `codex-session` does not carry what you approved or
+  enabled in this session, because it cannot tell which decision is newer. A
+  disable or a removed trust always counts.
 - You start `codex-session` for the first time after the update that added this
   page. Approve your hooks one more time.
 
@@ -57,6 +61,8 @@ the entry from the store:
 3. Save the file with its mode `600`. `codex-session` does not read a store that
    another user can read.
 
+If you delete the file, you clear every stored decision, each disable included.
+
 You can delete the entry from the `config.toml` of a session folder instead. The
 next start in that group removes it from the store.
 
@@ -72,10 +78,19 @@ A value of a profile file has an effect only when you select the profile.
 
 ## If the store has an error
 
-`codex-session` starts Codex without the carried decisions and writes a warning
-to its log. Codex then runs none of these hooks before you approve them again.
-`codex-session` does not replace a store that it cannot read. Correct the file, or
-delete it to start with an empty store.
+`codex-session` starts Codex without the stored decisions and writes a warning to
+its log. Codex then asks again for each hook whose trust was in the store.
+
+A hook can still run in that case, although you disabled it: a recipe layer or a
+profile file sets its trust, and only the disable is in the store. A disable from
+the same group that is not in the store yet still holds.
+
+`codex-session` does not replace a store that it cannot read. It keeps each
+disable and each removed trust from that time, and stores them when the store is
+correct again. Correct the file, or delete it to start with an empty store.
+
+If another process holds the lock of the store for more than two seconds, the
+start goes on. It uses the stored decisions and saves the new ones later.
 
 ## The limit of a trust
 

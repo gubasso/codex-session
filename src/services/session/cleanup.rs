@@ -7,11 +7,11 @@
 //! A group folder holds the conversations of the user. Each doubt, such as a
 //! failed read or a failed lock, keeps the folder.
 
-use std::io::ErrorKind;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, SystemTime};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
 
 /// How long a group folder stays after its last activity.
 pub(crate) const MAX_IDLE: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -141,27 +141,25 @@ fn is_recent(metadata: &std::fs::Metadata, max_age: Duration) -> std::io::Result
         .map_or(true, |age| age <= max_age))
 }
 
-/// True when a background server of Codex accepts connections for this group.
+/// True when a background server of Codex holds the control socket of this
+/// group. Never waits, because a server that hangs would block each start.
 fn control_socket_listens(group_dir: &Utf8Path) -> std::io::Result<bool> {
     // Codex makes the control path a symbolic link to the real socket. The
     // link is resolved first, because the control path itself is often longer
     // than a socket address can be.
-    let result = group_dir
-        .join(CONTROL_SOCKET)
-        .as_std_path()
-        .canonicalize()
-        .and_then(UnixStream::connect);
-    match result {
-        Ok(_) => Ok(true),
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(err) => Err(err),
+    let socket_path = match group_dir.join(CONTROL_SOCKET).as_std_path().canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let address = SocketAddrUnix::new(&socket_path)?;
+    let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    rustix::fs::fcntl_setfl(&socket, rustix::fs::OFlags::NONBLOCK)?;
+    match rustix::net::connect(&socket, &address) {
+        // The queue of a server that hangs is full, and the server lives.
+        Ok(()) | Err(Errno::WOULDBLOCK) => Ok(true),
+        Err(Errno::CONNREFUSED | Errno::NOENT) => Ok(false),
+        Err(errno) => Err(errno.into()),
     }
 }
 

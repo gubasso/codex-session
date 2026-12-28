@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 #![allow(missing_docs)]
 
 //! The clean-up keeps a group folder that is in use or had recent activity.
@@ -32,6 +32,8 @@ fn new_env() -> TestEnv {
 fn clean_up(env: &TestEnv) {
     env.cmd()
         .args(["--account", "other", "--group", "other", "version"])
+        // A clean-up that blocks fails the test.
+        .timeout(Duration::from_secs(10))
         .assert()
         .success();
 }
@@ -196,6 +198,36 @@ fn listening_control_socket_survives() {
     let group = old_group(&env, &"s".repeat(64));
     let socket = env.tmp.path().join("server.sock");
     let _listener = UnixListener::bind(&socket).unwrap();
+    link_control_socket(&group, &socket);
+
+    clean_up(&env);
+
+    assert!(group.join(ROLLOUT).exists());
+}
+
+/// A server that hangs accepts nothing, so its queue fills up. A connection
+/// that waits would then block each start.
+#[test]
+fn full_control_socket_queue_survives() {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+
+    let env = new_env();
+    let group = old_group(&env, &"f".repeat(64));
+    let socket = env.tmp.path().join("hung.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    rustix::net::listen(&listener, 0).unwrap();
+    let address = SocketAddrUnix::new(&socket).unwrap();
+    let mut queued = Vec::new();
+    loop {
+        let client = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        rustix::fs::fcntl_setfl(&client, rustix::fs::OFlags::NONBLOCK).unwrap();
+        match rustix::net::connect(&client, &address) {
+            Ok(()) => queued.push(client),
+            Err(rustix::io::Errno::WOULDBLOCK) => break,
+            Err(errno) => panic!("cannot fill the queue: {errno}"),
+        }
+        assert!(queued.len() < 100, "the queue never fills");
+    }
     link_control_socket(&group, &socket);
 
     clean_up(&env);

@@ -469,6 +469,67 @@ fn stale_index_entry_fails_and_starts_no_child() {
     assert!(!env.named_group_dir("beta", "own").exists());
 }
 
+/// Run the commands while nobody can read `path`. Each one fails with exit 74,
+/// names the path, and starts no child.
+#[track_caller]
+fn assert_unreadable(env: &TestEnv, path: &std::path::Path, commands: &[&[&str]]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let set_mode = |mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for args in commands {
+        set_mode(0o000);
+        let output = cmd(env, &["--"]).args(*args).output().unwrap();
+        set_mode(0o700);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(74), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(path.to_str().unwrap()),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("no longer on disk"), "{args:?}: {stderr}");
+        assert!(!env.argv_file.exists(), "the child started for {args:?}");
+    }
+}
+
+#[test]
+fn unreadable_folder_is_no_proof_that_a_conversation_is_gone() {
+    let env = env_with_name();
+    write_index(&env, &[(ID, "own"), (ID, "cur"), (ID, "own")]);
+    let day = owner_dir(&env).join("sessions/2026/12/20");
+    assert_unreadable(
+        &env,
+        &day,
+        &[
+            &["resume", ID],
+            &["queue", "--thread", ID],
+            &["delete", ID],
+            &["resume", "--last", "--all-groups"],
+        ],
+    );
+    // The folder of another group counts too, also with no index entry.
+    let other = env.named_group_dir("alpha", "other").join("sessions");
+    std::fs::create_dir_all(&other).unwrap();
+    assert_unreadable(
+        &env,
+        &other,
+        &[&["fork", UNKNOWN_ID], &["resume", "a-name"]],
+    );
+    let names = owner_dir(&env).join("session_index.jsonl");
+    assert_unreadable(&env, &names, &[&["resume", NAME]]);
+}
+
+#[test]
+fn unreadable_folder_does_not_hide_another_owner() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = env_with_conversation();
+    let other = env.named_group_dir("alpha", "other").join("sessions");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_owner(&env, &["resume", ID]);
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 fn stale_index_entry_does_not_hide_the_owner() {
     let env = env_with_conversation();

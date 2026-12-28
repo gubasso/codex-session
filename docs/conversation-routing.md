@@ -30,6 +30,11 @@ An unknown id gives exit code 75 in every row, and Codex does not start. The sam
 applies to a conversation that a clean-up or a deletion removed, also if the thread
 index of codex-session still names it.
 
+If codex-session finds no owner and cannot read one of the folders that it
+searched, the command fails with exit code 74 and prints the path. The
+conversation possibly still exists there. So exit code 75 means "unknown or gone",
+and 74 means "cannot be read". Codex starts in neither case.
+
 ## Commands with a name
 
 | Command                                                               | Runs in                                     |

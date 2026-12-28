@@ -10,6 +10,7 @@
 
 mod support;
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
@@ -87,6 +88,11 @@ impl Fixture {
 
     fn store_path(&self) -> PathBuf {
         self.env.state_session_root().join("hook-state.toml")
+    }
+
+    /// The entries of the store.
+    fn store(&self) -> toml::Table {
+        state_table(&read(&self.store_path()))
     }
 
     fn command(&self, account: &str, group: &str) -> assert_cmd::Command {
@@ -334,7 +340,78 @@ fn newer_disable_survives_an_older_session_that_only_trusts() {
 
     let seen = fx.look("alpha", "g1");
     assert_eq!(seen.enabled(HOOK), Some(false));
-    assert_eq!(seen.hash(HOOK).as_deref(), Some("h2"));
+    assert_eq!(
+        seen.hash(HOOK).as_deref(),
+        Some("h1"),
+        "the store changed after the older session started"
+    );
+}
+
+/// An approval that the user removed does not come back from a session that
+/// ended with no collect.
+#[test]
+fn removed_trust_does_not_come_back_from_a_killed_session() {
+    for delete_the_file in [true, false] {
+        let fx = Fixture::new();
+        if !delete_the_file {
+            fx.look("alpha", "g1");
+        }
+        let empty = std::fs::read(fx.store_path()).ok();
+        fx.open("beta", "g2", Some(&trusted(HOOK, "h1")), None)
+            .kill();
+        fx.session("alpha", "g1", &trusted(HOOK, "h1"));
+        // Both forms lead back to the store that the killed session saw.
+        match empty {
+            None => std::fs::remove_file(fx.store_path()).unwrap(),
+            Some(empty) => std::fs::write(fx.store_path(), empty).unwrap(),
+        }
+
+        assert_eq!(fx.look("alpha", "g1").entry(HOOK), None);
+        assert_eq!(fx.look("beta", "g2").entry(HOOK), None);
+        assert_eq!(fx.look("alpha", "g1").entry(HOOK), None);
+    }
+}
+
+/// An enable of an older session, open or killed, and in both forms, does not
+/// undo a newer disable.
+#[test]
+fn older_enable_does_not_undo_a_newer_disable() {
+    let enabled = entry(HOOK, "enabled = true\ntrusted_hash = \"h1\"");
+    for form in [&enabled, &trusted(HOOK, "h1")] {
+        for killed in [true, false] {
+            let fx = Fixture::new();
+            fx.session("alpha", "g1", &disabled(HOOK, "h1"));
+            let older = fx.open("beta", "g2", Some(form), None);
+            fx.session("alpha", "g1", &enabled);
+            fx.session("alpha", "g1", &disabled(HOOK, "h1"));
+            if killed {
+                older.kill();
+            } else {
+                older.close();
+            }
+            fx.look("beta", "g2");
+            assert_eq!(
+                fx.look("alpha", "g3").enabled(HOOK),
+                Some(false),
+                "killed: {killed}, form: {form}"
+            );
+        }
+    }
+}
+
+/// Sessions that overlap and decide nothing new do not refuse the decision of
+/// each other.
+#[test]
+fn session_without_a_new_decision_makes_no_other_session_stale() {
+    let fx = Fixture::new();
+    fx.session("alpha", "g1", &trusted(HOOK, "h1"));
+    let project = "/work/app/.codex/hooks.json:stop:0:0";
+    let both = trusted(HOOK, "h1") + &trusted(project, "hp");
+    let open = fx.open("alpha", "g2", None, Some(&both));
+    fx.look("beta", "g1");
+    fx.session("beta", "g2", &trusted(HOOK, "h1"));
+    open.close();
+    assert_eq!(fx.look("beta", "g1").hash(project).as_deref(), Some("hp"));
 }
 
 #[test]
@@ -350,7 +427,7 @@ fn folder_without_baseline_does_not_bring_a_trust_back() {
     std::fs::remove_file(fx.store_path()).unwrap();
 
     assert_eq!(fx.look("alpha", "g1").entry(HOOK), None);
-    assert!(!fx.store_path().exists());
+    assert!(fx.store().is_empty());
 }
 
 #[test]
@@ -434,7 +511,7 @@ fn killed_session_keeps_its_trust() {
     let fx = Fixture::new();
     let open = fx.open("alpha", "g1", Some(&trusted(HOOK, "h1")), None);
     open.kill();
-    assert!(!fx.store_path().exists(), "nothing ran after the child");
+    assert!(fx.store().is_empty(), "nothing ran after the child");
     assert_eq!(fx.look("alpha", "g1").hash(HOOK).as_deref(), Some("h1"));
 }
 
@@ -484,7 +561,7 @@ fn wrapper_never_adds_a_hash_or_the_bypass_flag() {
         assert!(!seen.text("config.toml").contains("trusted_hash"));
         assert_eq!(seen.text("argv"), "exec\nhi\n");
     }
-    assert!(!fx.store_path().exists());
+    assert!(fx.store().is_empty());
 }
 
 #[test]
@@ -502,4 +579,90 @@ fn broken_store_does_not_stop_the_start() {
     // The starts with the broken store removed nothing.
     std::fs::write(fx.store_path(), good).unwrap();
     assert_eq!(fx.look("beta", "g2").hash(HOOK).as_deref(), Some("h1"));
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The store has a mode that the wrapper refuses, while the user disables one
+/// hook and removes the trust of another.
+#[test]
+fn decisions_stay_pending_while_the_store_is_unreadable() {
+    let fx = Fixture::new();
+    let project = "/work/app/.codex/hooks.json:stop:0:0";
+    fx.session(
+        "alpha",
+        "g1",
+        &(trusted(HOOK, "h1") + &trusted(project, "hp")),
+    );
+    let open = fx.open("alpha", "g1", None, Some(&disabled(HOOK, "h1")));
+    set_mode(&fx.store_path(), 0o644);
+    open.close();
+
+    // The disable holds at once, and through more than one start.
+    for _ in 0..2 {
+        assert_eq!(fx.look("alpha", "g1").enabled(HOOK), Some(false));
+    }
+
+    set_mode(&fx.store_path(), 0o600);
+    fx.look("alpha", "g1");
+    let seen = fx.look("beta", "g2");
+    assert_eq!(seen.enabled(HOOK), Some(false));
+    assert_eq!(seen.hash(HOOK).as_deref(), Some("h1"));
+    assert_eq!(seen.entry(project), None);
+}
+
+#[test]
+fn file_that_does_not_parse_does_not_hide_the_others() {
+    let fx = Fixture::new();
+    let project = "/work/app/.codex/hooks.json:stop:0:0";
+    fx.env.write_profile_file("prof", &trusted(project, "hp"));
+    fx.session(
+        "alpha",
+        "g1",
+        &(trusted(HOOK, "h1") + &trusted(project, "hp")),
+    );
+
+    let late = disabled(HOOK, "h1") + &trusted(project, "hp");
+    let open = fx.open("alpha", "g1", None, Some(&late));
+    let profile = fx
+        .env
+        .named_group_dir("alpha", "g1")
+        .join("prof.config.toml");
+    std::fs::write(profile, "[broken").unwrap();
+    open.close();
+
+    let seen = fx.look("alpha", "g1");
+    assert_eq!(seen.enabled(HOOK), Some(false));
+    assert_eq!(seen.hash(project).as_deref(), Some("hp"), "no removal");
+}
+
+#[test]
+fn entry_with_a_wrong_type_is_dropped_whole() {
+    let fx = Fixture::new();
+    let wrong = "enabled = \"false\"\ntrusted_hash = \"h1\"";
+    fx.session("alpha", "g1", &entry(HOOK, wrong));
+    assert_eq!(fx.look("alpha", "g1").entry(HOOK), None);
+}
+
+#[test]
+fn held_lock_does_not_stop_a_start_or_lose_a_disable() {
+    let fx = Fixture::new();
+    fx.session("alpha", "g1", &trusted(HOOK, "h1"));
+    let open = fx.open("alpha", "g1", None, Some(&disabled(HOOK, "h1")));
+    let lock = std::fs::File::open(fx.env.state_session_root().join(".hook-state.lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let begin = Instant::now();
+    open.close();
+    let seen = fx.look("alpha", "g1");
+    assert!(begin.elapsed() < Duration::from_secs(20));
+    assert_eq!(seen.enabled(HOOK), Some(false), "it holds at once");
+    assert_eq!(fx.store().len(), 1);
+    assert!(!read(&fx.store_path()).contains("enabled"));
+
+    drop(lock);
+    fx.look("alpha", "g1");
+    assert_eq!(fx.look("beta", "g2").enabled(HOOK), Some(false));
 }

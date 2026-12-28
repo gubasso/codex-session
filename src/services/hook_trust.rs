@@ -12,7 +12,8 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,11 @@ const STORE_FILE: &str = "hook-state.toml";
 const LOCK_FILE: &str = ".hook-state.lock";
 /// The state of each file at the last sync, relative to the session folder.
 const BASELINE_FILE: &str = ".codex-session-hook-state.toml";
+/// The changes that no sync moved into the store yet, relative to the session
+/// folder.
+const PENDING_FILE: &str = ".codex-session-hook-pending.toml";
+/// The limit of the wait for the lock. A start goes on without it.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 /// Stands for the session folder in a stored key. An absolute path never
 /// starts with it.
 const HOME_PREFIX: &str = "$CODEX_HOME/";
@@ -80,18 +86,10 @@ struct Entry {
 }
 
 impl Entry {
-    fn from_toml(value: &toml::Value) -> Self {
-        let text = |name| {
-            value
-                .get(name)
-                .and_then(toml::Value::as_str)
-                .map(ToOwned::to_owned)
-        };
-        Self {
-            enabled: value.get("enabled").and_then(toml::Value::as_bool),
-            trusted_hash: text("trusted_hash"),
-            trusted_content_hash: text("trusted_content_hash"),
-        }
+    /// `None` for an entry with a wrong type. Codex ignores such an entry, so no
+    /// part of it is a decision.
+    fn from_toml(value: &toml::Value) -> Option<Self> {
+        value.clone().try_into().ok()
     }
 
     /// Drop an approval that is not safe to carry. For a plugin with no
@@ -140,10 +138,52 @@ struct StoreHooks {
 }
 
 /// Hook states by file name, for one session folder.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+type Files = BTreeMap<String, States>;
+
+/// The hook states of a session folder at the last sync.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Baseline {
+    /// The store at that time.
     #[serde(default)]
-    files: BTreeMap<String, States>,
+    stamp: Option<Stamp>,
+    #[serde(default)]
+    files: Files,
+}
+
+/// The identity of one version of the store. A write of this module and an
+/// edit by hand both change it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Stamp {
+    inode: i64,
+    size: i64,
+    changed_s: i64,
+    changed_ns: i64,
+}
+
+impl Stamp {
+    fn of(path: &Utf8Path) -> Option<Self> {
+        let metadata = std::fs::symlink_metadata(path.as_std_path()).ok()?;
+        Some(Self {
+            inode: metadata.ino().cast_signed(),
+            size: metadata.size().cast_signed(),
+            changed_s: metadata.ctime(),
+            changed_ns: metadata.ctime_nsec(),
+        })
+    }
+}
+
+/// What a session changed in its folder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Change {
+    before: Baseline,
+    #[serde(default)]
+    now: Files,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Pending {
+    #[serde(default)]
+    changes: Vec<Change>,
 }
 
 /// A session folder, with the mapping between its keys and the stored keys.
@@ -183,9 +223,14 @@ impl<'a> Home<'a> {
         self.path.join(BASELINE_FILE)
     }
 
-    /// Read the hook states of `config.toml` and of each profile file.
-    fn read_files(&self) -> Result<Baseline, HookTrustError> {
-        let mut files = BTreeMap::new();
+    fn pending_path(&self) -> Utf8PathBuf {
+        self.path.join(PENDING_FILE)
+    }
+
+    /// Read the hook states of `config.toml` and of each profile file. A file
+    /// that does not parse says nothing, so it keeps its state of `before`.
+    fn read_files(&self, before: Option<&Baseline>) -> Result<Files, HookTrustError> {
+        let mut files = Files::new();
         let entries = std::fs::read_dir(self.path.as_std_path())
             .map_err(|source| io_error(self.path, source))?;
         for entry in entries {
@@ -196,11 +241,18 @@ impl<'a> Home<'a> {
             if name != "config.toml" && !name.ends_with(".config.toml") {
                 continue;
             }
-            if let Some(table) = read_config(&self.path.join(&name))? {
-                files.insert(name, self.states_of(&table));
+            let states = match read_config(&self.path.join(&name)) {
+                Ok(table) => table.map(|table| self.states_of(&table)),
+                Err(err) => {
+                    log_error("hook-trust.read", Err(err));
+                    before.and_then(|before| before.files.get(&name).cloned())
+                }
+            };
+            if let Some(states) = states {
+                files.insert(name, states);
             }
         }
-        Ok(Baseline { files })
+        Ok(files)
     }
 
     fn states_of(&self, config: &toml::Table) -> States {
@@ -216,46 +268,70 @@ impl<'a> Home<'a> {
             // Codex gives this literal text no meaning, so it is no state of a
             // hook, and it must not pass for a stored key.
             .filter(|(key, _)| !key.starts_with(HOME_PREFIX))
-            .map(|(key, value)| {
+            .filter_map(|(key, value)| {
                 let key = self.stored_key(key);
-                let entry = Entry::from_toml(value).without_unsafe_approval(&key);
-                (key, entry)
+                let entry = Entry::from_toml(value)?.without_unsafe_approval(&key);
+                Some((key, entry))
             })
             .filter(|(_, entry)| !entry.is_empty())
             .collect()
     }
 
-    fn write_baseline(&self, baseline: &Baseline) -> Result<(), HookTrustError> {
-        write_toml(&self.baseline_path(), baseline)
+    fn write_baseline(&self, stamp: Option<Stamp>, files: Files) -> Result<(), HookTrustError> {
+        write_toml(&self.baseline_path(), &Baseline { stamp, files })
     }
 
-    /// Move the changes since the baseline into the store. Return the state
-    /// of the files now, which the caller writes as the next baseline.
-    fn sync_into_store(&self, state_dir: &Utf8Path) -> Result<Baseline, HookTrustError> {
-        let now = self.read_files()?;
+    /// Read what the session folder changed and no sync moved into the store.
+    fn changes(&self) -> Result<Changes, HookTrustError> {
+        let pending = read_toml::<Pending>(&self.pending_path())?.unwrap_or_default();
+        let had_pending = !pending.changes.is_empty();
+        let mut list = pending.changes;
+        let before = read_toml::<Baseline>(&self.baseline_path())?;
+        let now = self.read_files(before.as_ref())?;
         // With no baseline, nothing tells a decision from an old copy of one,
         // so nothing counts as a change.
-        let Some(before) = read_toml::<Baseline>(&self.baseline_path())? else {
-            return Ok(now);
-        };
-        if before == now {
-            return Ok(now);
+        if let Some(before) = before
+            && before.files != now
+        {
+            list.push(Change {
+                before,
+                now: now.clone(),
+            });
         }
-        let store_before = read_store(state_dir)?;
-        let mut store = store_before.clone();
-        apply_changes(&mut store, &before, &now);
-        if store != store_before {
+        Ok(Changes {
+            list,
+            had_pending,
+            now,
+        })
+    }
+
+    /// Move the changes into the store, under the lock. Return the store.
+    fn sync(&self, state_dir: &Utf8Path, changes: &Changes) -> Result<States, HookTrustError> {
+        let path = state_dir.join(STORE_FILE);
+        let stamp = Stamp::of(&path);
+        let before = read_store(state_dir)?;
+        let mut store = before.clone();
+        apply_changes(&mut store, stamp.as_ref(), &changes.list);
+        // An empty store is written too. So a store that is absent is one that
+        // the user deleted, and no baseline has a stamp that matches it. Equal
+        // content is not written, because each write makes the older baselines
+        // stale.
+        if store != before || stamp.is_none() {
             let file = Store {
-                hooks: StoreHooks { state: store },
+                hooks: StoreHooks {
+                    state: store.clone(),
+                },
             };
-            write_toml(&state_dir.join(STORE_FILE), &file)?;
+            write_toml(&path, &file)?;
         }
-        Ok(now)
+        if changes.had_pending {
+            remove_file(&self.pending_path())?;
+        }
+        Ok(store)
     }
 
     /// Fill each unit that `config.toml` does not set from the store.
-    fn fill_config(&self, state_dir: &Utf8Path) -> Result<(), HookTrustError> {
-        let store = read_store(state_dir)?;
+    fn fill_config(&self, store: &States) -> Result<(), HookTrustError> {
         if store.is_empty() {
             return Ok(());
         }
@@ -265,7 +341,7 @@ impl<'a> Home<'a> {
         if let Some(state) =
             child_table(&mut config, "hooks").and_then(|hooks| child_table(hooks, "state"))
         {
-            for (key, entry) in &store {
+            for (key, entry) in store {
                 if let Some(target) = child_table(state, &self.local_key(key)) {
                     fill_entry(target, entry);
                 }
@@ -278,14 +354,23 @@ impl<'a> Home<'a> {
     }
 }
 
-/// Move the hook decisions of a session that ended into the store. An error
-/// is logged, because the only result of a lost decision is that Codex asks
-/// again.
+/// The changes of one session folder, oldest first.
+#[derive(Debug, Default)]
+struct Changes {
+    list: Vec<Change>,
+    had_pending: bool,
+    /// The state of the files now.
+    now: Files,
+}
+
+/// Move the hook decisions of a session that ended into the store. After an
+/// error, the baseline stays as it is, so the next sync finds the same changes.
 pub(crate) fn collect(home: &Utf8Path, state_dir: &Utf8Path) {
     let home = Home::new(home);
     let result = lock(state_dir).and_then(|_lock| {
-        let now = home.sync_into_store(state_dir)?;
-        home.write_baseline(&now)
+        let changes = home.changes()?;
+        home.sync(state_dir, &changes)?;
+        home.write_baseline(Stamp::of(&state_dir.join(STORE_FILE)), changes.now)
     });
     log_error("hook-trust.collect", result);
 }
@@ -302,29 +387,55 @@ pub(crate) fn collect_before_compose<'a>(
     state_dir: &'a Utf8Path,
 ) -> Composing<'a> {
     let home = Home::new(home);
-    let lock = match lock(state_dir) {
-        Ok(lock) => {
+    let lock = lock(state_dir)
+        .map_err(|err| log_error("hook-trust.collect", Err(err)))
+        .ok();
+    let changes = home.changes().unwrap_or_else(|err| {
+        log_error("hook-trust.collect", Err(err));
+        Changes::default()
+    });
+    // Without the lock, the store is only read. Each write replaces the file as
+    // a whole, so the read finds one complete version.
+    let stamp = Stamp::of(&state_dir.join(STORE_FILE));
+    let synced = lock
+        .as_ref()
+        .map(|_| home.sync(state_dir, &changes))
+        .and_then(|result| {
+            result
+                .map_err(|err| log_error("hook-trust.collect", Err(err)))
+                .ok()
+        });
+    let (stamp, store) = if let Some(store) = synced {
+        (Stamp::of(&state_dir.join(STORE_FILE)), store)
+    } else {
+        // The composition replaces the files that hold the changes, so keep
+        // the changes for the next sync, and let them count for this start.
+        if !changes.list.is_empty() {
+            let pending = Pending {
+                changes: changes.list.clone(),
+            };
             log_error(
-                "hook-trust.collect",
-                home.sync_into_store(state_dir).map(|_| ()),
+                "hook-trust.pending",
+                write_toml(&home.pending_path(), &pending),
             );
-            Some(lock)
         }
-        Err(err) => {
-            log_error("hook-trust.collect", Err(err));
-            None
-        }
+        let (current, mut store) = read_store(state_dir).map_or_else(
+            |err| {
+                log_error("hook-trust.collect", Err(err));
+                (None, States::new())
+            },
+            |store| (stamp.clone(), store),
+        );
+        apply_changes(&mut store, current.as_ref(), &changes.list);
+        (stamp, store)
     };
-    let path = home.baseline_path();
-    if let Err(source) = std::fs::remove_file(path.as_std_path())
-        && source.kind() != std::io::ErrorKind::NotFound
-    {
-        log_error("hook-trust.collect", Err(io_error(&path, source)));
-    }
+    log_error("hook-trust.collect", remove_file(&home.baseline_path()));
     Composing {
         home,
-        state_dir,
-        lock,
+        store,
+        stamp,
+        armed: true,
+        _lock: lock,
     }
 }
 
@@ -332,18 +443,20 @@ pub(crate) fn collect_before_compose<'a>(
 #[must_use = "the composed config.toml holds no carried state before `restore`"]
 pub(crate) struct Composing<'a> {
     home: Home<'a>,
-    state_dir: &'a Utf8Path,
-    /// `None` if the lock failed. Then nothing is restored.
-    lock: Option<File>,
+    store: States,
+    /// The version of `store`.
+    stamp: Option<Stamp>,
+    /// Always true, except in a test that plays the death of the process.
+    armed: bool,
+    /// `None` if the lock was not free in time.
+    _lock: Option<File>,
 }
 
 impl Composing<'_> {
     /// Fill the composed `config.toml` with the decisions of the store. A
     /// value that a configuration file of the user sets stays.
     pub(crate) fn restore(self) {
-        if self.lock.is_some() {
-            log_error("hook-trust.restore", self.home.fill_config(self.state_dir));
-        }
+        log_error("hook-trust.restore", self.home.fill_config(&self.store));
     }
 }
 
@@ -352,23 +465,37 @@ impl Drop for Composing<'_> {
     /// the composition failed, so that a session that is open in the folder
     /// keeps a baseline.
     fn drop(&mut self) {
-        if self.lock.is_some() {
+        if self.armed {
             let result = self
                 .home
-                .read_files()
-                .and_then(|now| self.home.write_baseline(&now));
+                .read_files(None)
+                .and_then(|files| self.home.write_baseline(self.stamp.take(), files));
             log_error("hook-trust.baseline", result);
         }
     }
 }
 
-/// Apply the difference of two states of one session folder to the store,
-/// unit by unit. A unit that did not change says nothing about the store.
-fn apply_changes(store: &mut States, before: &Baseline, now: &Baseline) {
+/// Apply the changes of one session folder to the store, unit by unit. A unit
+/// that did not change says nothing about the store.
+///
+/// `stamp` is the version of the store. A session has no record of when the
+/// user decided. So a change that lets a hook run counts only if the store is
+/// still the one that the session started from. A change that stops a hook
+/// always counts.
+fn apply_changes(store: &mut States, stamp: Option<&Stamp>, changes: &[Change]) {
+    for change in changes {
+        let is_current = stamp.is_some() && change.before.stamp.as_ref() == stamp;
+        apply_change(store, is_current, change);
+    }
+    store.retain(|_, entry| !entry.is_empty());
+}
+
+fn apply_change(store: &mut States, is_current: bool, change: &Change) {
     let none = Entry::default();
+    let old_files = &change.before.files;
     // Removals go first, so that a decision that moved to another file stays.
-    for (file, old_states) in &before.files {
-        let Some(new_states) = now.files.get(file) else {
+    for (file, old_states) in old_files {
+        let Some(new_states) = change.now.get(file) else {
             // A file that is gone is no decision about its hooks.
             continue;
         };
@@ -378,29 +505,52 @@ fn apply_changes(store: &mut States, before: &Baseline, now: &Baseline) {
                 continue;
             };
             if old.enabled.is_some() && new.enabled.is_none() {
-                stored.enabled = None;
+                // Without `enabled = false`, the hook is enabled.
+                if is_current || stored.enabled != Some(false) {
+                    stored.enabled = None;
+                } else {
+                    log_refused(key, "enabled");
+                }
             }
             if old.trusted_hash.is_some() && new.trusted_hash.is_none() {
                 stored.set_approval(&none);
             }
         }
     }
-    for (file, new_states) in &now.files {
-        let old_states = before.files.get(file);
+    for (file, new_states) in &change.now {
+        let old_states = old_files.get(file);
         for (key, new) in new_states {
             let old = old_states
                 .and_then(|states| states.get(key))
                 .unwrap_or(&none);
             let stored = store.entry(key.clone()).or_default();
-            if new.enabled.is_some() && new.enabled != old.enabled {
-                stored.enabled = new.enabled;
+            if new.enabled.is_some() && new.enabled != old.enabled && new.enabled != stored.enabled
+            {
+                if is_current || new.enabled == Some(false) {
+                    stored.enabled = new.enabled;
+                } else {
+                    log_refused(key, "enabled");
+                }
             }
-            if new.trusted_hash.is_some() && !new.same_approval(old) {
-                stored.set_approval(new);
+            if new.trusted_hash.is_some() && !new.same_approval(old) && !new.same_approval(stored) {
+                if is_current {
+                    stored.set_approval(new);
+                } else {
+                    log_refused(key, "trusted_hash");
+                }
             }
         }
     }
-    store.retain(|_, entry| !entry.is_empty());
+}
+
+fn log_refused(key: &str, unit: &'static str) {
+    tracing::warn!(
+        op = "hook-trust.collect",
+        outcome = "refused",
+        key,
+        unit,
+        "the store changed after the session started; Codex asks again"
+    );
 }
 
 fn fill_entry(target: &mut toml::Table, entry: &Entry) {
@@ -492,7 +642,14 @@ fn write_toml<T: Serialize>(path: &Utf8Path, value: &T) -> Result<(), HookTrustE
     Ok(())
 }
 
-/// Take the lock. It ends when the file is dropped.
+fn remove_file(path: &Utf8Path) -> Result<(), HookTrustError> {
+    match std::fs::remove_file(path.as_std_path()) {
+        Err(source) if source.kind() != std::io::ErrorKind::NotFound => Err(io_error(path, source)),
+        _ => Ok(()),
+    }
+}
+
+/// Take the lock, or fail after `LOCK_WAIT`. It ends when the file is dropped.
 fn lock(state_dir: &Utf8Path) -> Result<File, HookTrustError> {
     ensure_owned_dir_0700(state_dir)?;
     let path = state_dir.join(LOCK_FILE);
@@ -509,9 +666,19 @@ fn lock(state_dir: &Utf8Path) -> Result<File, HookTrustError> {
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(path.as_std_path())
         .map_err(failed)?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
-        .map_err(|errno| failed(errno.into()))?;
-    Ok(file)
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(errno)
+                if (errno == rustix::io::Errno::WOULDBLOCK || errno == rustix::io::Errno::INTR)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(errno) => return Err(failed(errno.into())),
+        }
+    }
 }
 
 fn io_error(path: &Utf8Path, source: std::io::Error) -> HookTrustError {
@@ -567,9 +734,9 @@ mod tests {
 
         let mut composing = collect_before_compose(&home, &state_dir);
         std::fs::write(home.join("config.toml"), "").unwrap();
-        // The kernel drops the lock of a process that died, and nothing else
-        // of the drop runs.
-        composing.lock = None;
+        // The kernel drops the lock of a process that died, and the drop does
+        // not run.
+        composing.armed = false;
         drop(composing);
 
         collect(&home, &state_dir);

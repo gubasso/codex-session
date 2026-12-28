@@ -75,6 +75,16 @@ impl Owner {
         })
     }
 
+    /// A clean-up or a deletion can leave an index entry with no conversation.
+    /// Codex creates the rollout before it ends, and the wrapper writes the entry
+    /// after that, so a live conversation always passes.
+    fn has_rollout(&self, root: Option<&camino::Utf8Path>) -> bool {
+        root.is_some_and(|root| {
+            rollout_scan::find_in_group(root, &self.resolved.id, &self.group_id, &self.thread_id)
+                .is_some()
+        })
+    }
+
     fn as_match(&self) -> ConversationMatch {
         ConversationMatch {
             thread_id: self.thread_id.clone(),
@@ -99,12 +109,17 @@ fn find_owner(
         conversation
     };
     let state_dir = &ctx.config.paths.state_dir;
-    if let Some(entry) = thread_index::lookup(state_dir, conversation)? {
-        return Owner::from_index(entry);
-    }
+    let root = session_root(ctx)?;
+    let indexed = thread_index::lookup(state_dir, conversation)?
+        .map(Owner::from_index)
+        .transpose()?;
+    let indexed = match indexed {
+        Some(owner) if owner.has_rollout(root.as_deref()) => return Ok(owner),
+        stale => stale,
+    };
 
-    if let Some(root) = session_root(ctx)? {
-        let registry = crate::services::account::registry::Registry::from_config(&ctx.config);
+    let registry = crate::services::account::registry::Registry::from_config(&ctx.config);
+    if let Some(root) = root {
         let accounts: Vec<_> = registry.list()?.into_iter().map(|entry| entry.id).collect();
         if let Some(owner) = rollout_scan::find_owner(&root, &accounts, conversation) {
             tracing::info!(
@@ -125,8 +140,20 @@ fn find_owner(
         }
     }
 
-    let recent = thread_index::recent_entries(state_dir, 5)?
+    if let Some(owner) = &indexed {
+        registry.expect_account_dir(&owner.resolved.id)?;
+    }
+    Err(owner_missing(ctx, conversation, indexed.is_some())?.into())
+}
+
+fn owner_missing(
+    ctx: &crate::context::AppContext,
+    conversation: &str,
+    gone: bool,
+) -> Result<AccountError, crate::error::AppError> {
+    let recent = thread_index::recent_entries(&ctx.config.paths.state_dir, 5)?
         .into_iter()
+        .filter(|entry| entry.thread_id != conversation)
         .map(|entry| crate::services::account::error::ThreadCandidate {
             thread_id: entry.thread_id,
             account: entry.account,
@@ -134,11 +161,11 @@ fn find_owner(
             created_at: entry.created_at,
         })
         .collect();
-    Err(AccountError::ResumeOwnerMissing {
+    Ok(AccountError::ResumeOwnerMissing {
         conversation: conversation.to_owned(),
+        gone,
         recent,
-    }
-    .into())
+    })
 }
 
 fn find_named_owner(
@@ -239,10 +266,17 @@ fn find_last_owner(
             crate::services::account::error::ResumeIndexScope::CurrentGroup,
         )
     };
-    entry.map_or_else(
-        || Err(AccountError::ResumeIndexEmpty { scope }.into()),
-        Owner::from_index,
-    )
+    let Some(entry) = entry else {
+        return Err(AccountError::ResumeIndexEmpty { scope }.into());
+    };
+    let owner = Owner::from_index(entry)?;
+    crate::services::account::registry::Registry::from_config(&ctx.config)
+        .expect_account_dir(&owner.resolved.id)?;
+    if owner.has_rollout(session_root(ctx)?.as_deref()) {
+        Ok(owner)
+    } else {
+        Err(owner_missing(ctx, &owner.thread_id, true)?.into())
+    }
 }
 
 /// Run a command in the account and the group of the conversation it names.

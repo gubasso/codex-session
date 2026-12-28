@@ -314,14 +314,18 @@ fn pinned_resume_missing_rollout_is_classified() {
     env.seed_account("work", "{\"token\":\"work\"}\n");
     let thread_id = "thread-no-rollout";
     write_thread_index_entry(&env, thread_id, "work", "stable-test");
+    write_rollout_for(&env, "work", "stable-test", thread_id);
+    // The rollout disappears after the wrapper looked for it.
+    let child = env.make_fake_codex_in_dir(
+        "rollout-removed",
+        "#!/usr/bin/env bash\n[ \"$1\" = --version ] && exit 0\n\
+        rm -r \"$CODEX_HOME/sessions\"\necho 'no rollout found' >&2\nexit 2\n",
+    );
 
     let assert = env
         .cmd()
         .env("CODEX_SESSION_GROUP", "stable-test")
-        .env(
-            "CODEX_SESSION_CHILD_BIN",
-            fixture_path("fake-codex-resume.sh"),
-        )
+        .env("CODEX_SESSION_CHILD_BIN", child.join("codex"))
         .args(["exec", "resume", thread_id])
         .assert()
         .failure()

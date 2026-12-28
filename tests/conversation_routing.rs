@@ -116,6 +116,23 @@ fn rename(env: &TestEnv, account: &str, group: &str, id: &str, name: &str) {
     .unwrap();
 }
 
+/// Write the thread index. Each entry is an id and a group of `beta`.
+fn write_index(env: &TestEnv, entries: &[(&str, &str)]) {
+    let lines: Vec<_> = entries
+        .iter()
+        .map(|(id, group)| {
+            format!(
+                "{{\"thread-id\":\"{id}\",\"account\":\"beta\",\"group-id\":\"{group}\",\
+                \"cwd\":\"/\",\"created-at\":\"2026-12-20T10:00:00Z\"}}\n"
+            )
+        })
+        .collect();
+    write_file(
+        &env.state_session_root().join("thread-index.jsonl"),
+        &lines.concat(),
+    );
+}
+
 /// An environment with the conversation `ID` in `beta/own`.
 fn env_with_conversation() -> TestEnv {
     let env = new_env();
@@ -410,14 +427,8 @@ fn resume_of_archived_conversation_keeps_the_answer_of_codex() {
 #[test]
 fn fork_last_uses_the_index() {
     let env = env_with_conversation();
-    let line = |id: &str, group: &str| {
-        format!(
-            "{{\"thread-id\":\"{id}\",\"account\":\"beta\",\"group-id\":\"{group}\",\
-            \"cwd\":\"/\",\"created-at\":\"2026-12-20T10:00:00Z\"}}\n"
-        )
-    };
-    let index = env.state_session_root().join("thread-index.jsonl");
-    write_file(&index, &(line(OTHER_ID, "cur") + &line(ID, "own")));
+    add_rollout(&env, "beta", "cur", OTHER_ID, "/elsewhere");
+    write_index(&env, &[(OTHER_ID, "cur"), (ID, "own")]);
 
     assert_eq!(child_argv(&env, &["fork", "--last"]), ["fork", OTHER_ID]);
     assert_eq!(
@@ -425,6 +436,63 @@ fn fork_last_uses_the_index() {
         env.named_group_dir("beta", "cur")
     );
     assert_owner(&env, &["fork", "--last", "--all-groups"]);
+}
+
+#[test]
+fn stale_index_entry_fails_and_starts_no_child() {
+    let env = new_env();
+    write_index(&env, &[(ID, "own"), (ID, "cur")]);
+    for args in [
+        &["resume", ID][..],
+        &["exec", "resume", ID],
+        &["fork", ID],
+        &["exec", "fork", ID],
+        &["queue", "--thread", ID, "--message", "x"],
+        &["archive", ID],
+        &["unarchive", ID],
+        &["delete", ID],
+        &["delete", "--force", ID],
+        &["migrate-rollouts", "--thread", ID],
+        &["resume", "--last"],
+        &["exec", "resume", "--last"],
+        &["resume", "--last", "--all-groups"],
+        &["resume", "--all"],
+        &["fork", "--last"],
+    ] {
+        let stderr = assert_refused(&env, args);
+        assert!(
+            stderr.contains(&format!("no conversation `{ID}`"))
+                && stderr.contains("the conversation is no longer on disk"),
+            "command: {args:?}, stderr: {stderr}"
+        );
+    }
+    assert!(!env.named_group_dir("beta", "own").exists());
+}
+
+#[test]
+fn stale_index_entry_does_not_hide_the_owner() {
+    let env = env_with_conversation();
+    write_index(&env, &[(ID, "removed")]);
+    assert_owner(&env, &["resume", ID]);
+    assert_owner(&env, &["queue", "--thread", ID]);
+}
+
+#[test]
+fn indexed_archived_and_compressed_rollouts_count() {
+    let env = new_env();
+    let name = "rollout-2026-12-20T10-00-00";
+    let owner = owner_dir(&env);
+    write_file(
+        &owner.join(format!("archived_sessions/{name}-{ID}.jsonl")),
+        "{}\n",
+    );
+    write_file(
+        &owner.join(format!("sessions/2026/12/20/{name}-{OTHER_ID}.jsonl.zst")),
+        "",
+    );
+    write_index(&env, &[(ID, "own"), (OTHER_ID, "own")]);
+    assert_owner(&env, &["unarchive", ID]);
+    assert_owner(&env, &["resume", OTHER_ID]);
 }
 
 #[test]

@@ -619,11 +619,14 @@ depends on the command:
 - `resume`, `fork`, `queue`, `archive`, `unarchive`, and `delete` compare the name
   with the label of each conversation. The label is the name that a rename gave,
   or the first message if there is none. Two matches give the error
-  `Multiple sessions match`.
-- `exec resume` and `exec fork` take the first match and give no such error. They
-  look at the titles in the database first, and at `session_index.jsonl` after
-  that. Without `--all`, `exec resume` accepts only a conversation of the current
-  working directory. In one experiment, the index gave the name to one
+  `Multiple sessions match`. For a name, `resume` and `fork` search only
+  interactive conversations, so they do not find one that `exec` started. `fork`
+  can also limit the search to the current model provider.
+- `exec resume` and `exec fork` take one match and give no such error. They look at
+  the titles in the database first, and take the conversation with the most recent
+  update. If no title matches, they look at `session_index.jsonl`. Without
+  `--all`, `exec resume` accepts only a conversation of the current working
+  directory. In one experiment, the index gave the name to one
   conversation, and `exec resume <name>` resumed a newer one whose first message
   was that name.
 

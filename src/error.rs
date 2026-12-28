@@ -193,6 +193,8 @@ impl AppError {
                 | crate::services::account::AccountError::AutoExhausted { .. }
                 | crate::services::account::AccountError::ResumeBlocked { .. }
                 | crate::services::account::AccountError::ResumeOwnerMissing { .. }
+                | crate::services::account::AccountError::ConversationAmbiguous { .. }
+                | crate::services::account::AccountError::ConversationOwnersDiffer { .. }
                 | crate::services::account::AccountError::ResumeIndexEmpty { .. }
                 | crate::services::account::AccountError::ResumeNoRollout { .. }
                 | crate::services::account::AccountError::LoginFailed { .. }
@@ -574,8 +576,25 @@ fn account_error_detail(err: &crate::services::account::AccountError) -> ErrorDe
             owner,
             others,
         } => resume_blocked_detail(thread_id, owner, others),
-        AccountError::ResumeOwnerMissing { thread_id, recent } => {
-            resume_owner_missing_detail(thread_id, recent)
+        AccountError::ResumeOwnerMissing {
+            conversation,
+            recent,
+        } => resume_owner_missing_detail(conversation, recent),
+        AccountError::ConversationAmbiguous { name, matches } => {
+            let mut why_line = "each of these conversations has the name:".to_owned();
+            append_conversation_block(&mut why_line, matches);
+            ErrorDetail {
+                what: format!("account: conversation name `{name}` is ambiguous"),
+                why_line,
+            }
+        }
+        AccountError::ConversationOwnersDiffer { matches } => {
+            let mut why_line = "one command runs in one account and one group:".to_owned();
+            append_conversation_block(&mut why_line, matches);
+            ErrorDetail {
+                what: "account: the conversations have different owners".to_owned(),
+                why_line,
+            }
         }
         AccountError::ResumeIndexEmpty { scope } => ErrorDetail {
             what: "account: no recorded threads to resume".to_owned(),
@@ -683,15 +702,27 @@ fn resume_blocked_detail(
 }
 
 fn resume_owner_missing_detail(
-    thread_id: &str,
+    conversation: &str,
     recent: &[crate::services::account::error::ThreadCandidate],
 ) -> ErrorDetail {
-    let mut why_line =
-        "not found in the thread index or any registered account's rollout store".to_owned();
+    let mut why_line = "no registered account has a conversation with this id or name".to_owned();
     append_thread_candidates_block(&mut why_line, recent);
     ErrorDetail {
-        what: format!("account: no rollout for thread {thread_id}"),
+        what: format!("account: no conversation `{conversation}`"),
         why_line,
+    }
+}
+
+fn append_conversation_block(
+    out: &mut String,
+    matches: &[crate::services::account::error::ConversationMatch],
+) {
+    for found in matches {
+        let _ = write!(
+            out,
+            "\n  • {} (account {}, group {})",
+            found.thread_id, found.account, found.group_id
+        );
     }
 }
 
@@ -925,8 +956,16 @@ fn error_hint(err: &AppError) -> Option<Cow<'static, str>> {
         AppError::Account(crate::services::account::AccountError::ResumeOwnerMissing {
             ..
         }) => Some(Cow::Borrowed(
-            "verify the id, or start a fresh thread: `codex-session exec …`",
+            "pass the id of the conversation; a name is known only after a rename",
         )),
+        AppError::Account(crate::services::account::AccountError::ConversationAmbiguous {
+            ..
+        }) => Some(Cow::Borrowed(
+            "pass one of these ids in the place of the name",
+        )),
+        AppError::Account(crate::services::account::AccountError::ConversationOwnersDiffer {
+            ..
+        }) => Some(Cow::Borrowed("run the command once for each owner")),
         AppError::Account(crate::services::account::AccountError::ResumeIndexEmpty { .. }) => {
             Some(Cow::Borrowed(
                 "start a fresh thread with `codex-session exec …`, or pass an explicit thread id",
@@ -1111,6 +1150,8 @@ const fn static_error_hint(err: &AppError) -> Option<&'static str> {
             | crate::services::account::AccountError::NoEligible { .. }
             | crate::services::account::AccountError::ResumeBlocked { .. }
             | crate::services::account::AccountError::ResumeOwnerMissing { .. }
+            | crate::services::account::AccountError::ConversationAmbiguous { .. }
+            | crate::services::account::AccountError::ConversationOwnersDiffer { .. }
             | crate::services::account::AccountError::ResumeIndexEmpty { .. }
             | crate::services::account::AccountError::ResumeNoRollout { .. }
             | crate::services::account::AccountError::QuotaFetch { .. }
@@ -1391,7 +1432,7 @@ mod tests {
     #[test]
     fn account_resume_owner_missing_maps_to_tempfail() {
         let err = AppError::Account(crate::services::account::AccountError::ResumeOwnerMissing {
-            thread_id: "thread-1".to_owned(),
+            conversation: "thread-1".to_owned(),
             recent: vec![crate::services::account::error::ThreadCandidate {
                 thread_id: "known-1".to_owned(),
                 account: "work".to_owned(),
@@ -1402,8 +1443,42 @@ mod tests {
         assert_eq!(err.exit_code(), 75);
         assert_eq!(err.kind(), "account-resume-owner-missing");
         let detail = super::detail(&err);
-        assert!(detail.what.contains("no rollout for thread thread-1"));
+        assert!(detail.what.contains("no conversation `thread-1`"));
         assert!(detail.why_line.contains("known-1 (work"));
+    }
+
+    #[test]
+    fn account_conversation_errors_map_to_tempfail_and_list_the_owners() {
+        use crate::services::account::AccountError;
+
+        let matches = vec![crate::services::account::error::ConversationMatch {
+            thread_id: "thread-1".to_owned(),
+            account: crate::services::account::AccountId::from_unchecked("work".to_owned()),
+            group_id: "stable".to_owned(),
+        }];
+        for (err, kind) in [
+            (
+                AccountError::ConversationAmbiguous {
+                    name: "talk".to_owned(),
+                    matches: matches.clone(),
+                },
+                "account-conversation-ambiguous",
+            ),
+            (
+                AccountError::ConversationOwnersDiffer { matches },
+                "account-conversation-owners-differ",
+            ),
+        ] {
+            let err = AppError::Account(err);
+            assert_eq!(err.exit_code(), 75);
+            assert_eq!(err.kind(), kind);
+            assert!(
+                super::detail(&err)
+                    .why_line
+                    .contains("thread-1 (account work, group stable)")
+            );
+            assert!(super::error_hint(&err).is_some());
+        }
     }
 
     #[test]

@@ -278,10 +278,8 @@ fn owner_missing_returns_classified_error_with_recent_candidates() {
         "resume child should not spawn on missing owner"
     );
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("account: no rollout for thread thread-missing"));
-    assert!(
-        stderr.contains("not found in the thread index or any registered account's rollout store")
-    );
+    assert!(stderr.contains("account: no conversation `thread-missing`"));
+    assert!(stderr.contains("no registered account has a conversation with this id or name"));
     assert!(stderr.contains("recent threads:"));
     assert!(stderr.contains("known-2 (default"));
     assert!(!stderr.contains("auto-selection enabled"));
@@ -437,7 +435,7 @@ fn resume_pin_override_emits_styled_warning() {
     assert!(stderr.contains(&format!(
         "warning: --account 'personal' ignored; thread {thread_id} owned by work"
     )));
-    assert!(stderr.contains("resume always pins to owner"));
+    assert!(stderr.contains("a conversation always runs in the account of its owner"));
 }
 
 #[test]

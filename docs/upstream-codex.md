@@ -618,10 +618,17 @@ depends on the command:
 
 - `resume`, `fork`, `queue`, `archive`, `unarchive`, and `delete` compare the name
   with the label of each conversation. The label is the name that a rename gave,
-  or the first message if there is none. Two matches give the error
-  `Multiple sessions match`. For a name, `resume` and `fork` search only
-  interactive conversations, so they do not find one that `exec` started. `fork`
-  can also limit the search to the current model provider.
+  or the first message if there is none. So a first message counts as a name. Two
+  matches give the error `Multiple sessions match`.
+- These six commands search different sets of conversations. `resume`, `fork`,
+  `archive`, `unarchive`, and `delete` find only interactive conversations by name,
+  so they skip one that `exec` started. `queue` finds that one too. `queue` and
+  `archive` skip an archived conversation, and `unarchive` finds only archived
+  ones. `fork` can also limit the search to the current model provider.
+- A skipped conversation gives no error if another one matches. In one experiment,
+  a conversation of `exec` had the name `docs`, and the first message of an
+  interactive one was `docs`. `archive docs` archived the interactive one.
+  `delete docs` asked for the interactive one and deleted it.
 - `exec resume` and `exec fork` take one match and give no such error. They look at
   the titles in the database first, and take the conversation with the most recent
   update. If no title matches, they look at `session_index.jsonl`. Without
@@ -650,8 +657,9 @@ These files of `CODEX_HOME` matter for a lookup from outside:
   `append_thread_name` in [`rollout/src/session_index.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/rollout/src/session_index.rs),
   `spawn_rollout_compression_worker` in [`rollout/src/compression.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/rollout/src/compression.rs).
 - **Implementation note:** The wrapper must choose the `CODEX_HOME` of the owner
-  before it starts any of these commands. `exec resume` and `exec fork` can pick
-  another conversation for a name, so an id is the safe form for them.
+  before it starts any of these commands. Codex can pick another conversation for a
+  name than the wrapper, so an id is the safe form for each of them. The exception
+  is `delete --force`: it refuses a name, and with an id it deletes with no question.
 
 ## F21 — Activity in `CODEX_HOME`
 

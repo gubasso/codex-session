@@ -1,3 +1,9 @@
+//! Search in the conversations of the registered accounts.
+//!
+//! What this is: a scan of the group folders for the rollout of an id and for
+//! the current names of conversations.
+//! What this is not: the thread index of the wrapper, see `thread_index`.
+
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::services::account::AccountId;
@@ -7,6 +13,42 @@ pub(crate) struct RolloutOwner {
     pub(crate) group_id: String,
     pub(crate) session_dir: Utf8PathBuf,
     pub(crate) rollout_path: Utf8PathBuf,
+    /// The rollout stands in `archived_sessions/`.
+    pub(crate) archived: bool,
+}
+
+/// The first path that a scan could not read. A conversation that the scan does
+/// not find then possibly still exists there.
+#[derive(Debug, Default)]
+pub(crate) struct Unreadable(pub(crate) Option<(Utf8PathBuf, std::io::Error)>);
+
+impl Unreadable {
+    /// A missing path holds no conversation, and neither does a file in the
+    /// place of a folder.
+    fn note(&mut self, path: &Utf8Path, err: std::io::Error) {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        if matches!(err.kind(), NotFound | NotADirectory) {
+            return;
+        }
+        tracing::warn!(op = "rollout_scan.read", path = %path, err = %err);
+        self.0.get_or_insert_with(|| (path.to_owned(), err));
+    }
+
+    fn read_dir(&mut self, dir: &Utf8Path) -> Vec<std::fs::DirEntry> {
+        let mut found = Vec::new();
+        match std::fs::read_dir(dir.as_std_path()) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => found.push(entry),
+                        Err(err) => self.note(dir, err),
+                    }
+                }
+            }
+            Err(err) => self.note(dir, err),
+        }
+        found
+    }
 }
 
 const MAX_FALLBACK_FILES: usize = 64;
@@ -16,35 +58,21 @@ pub(crate) fn find_owner(
     root: &Utf8Path,
     account_ids: &[AccountId],
     thread_id: &str,
+    unreadable: &mut Unreadable,
 ) -> Option<RolloutOwner> {
     // The content-fallback budget is shared across the whole walk so a large
     // multi-account/multi-group tree cannot multiply the scan cost.
     let mut fallback_budget = MAX_FALLBACK_FILES;
     for account in account_ids {
-        let groups_dir = root.join("accounts").join(account.as_str()).join("groups");
-        let entries = match std::fs::read_dir(groups_dir.as_std_path()) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                tracing::debug!(
-                    op = "rollout_scan.read_groups",
-                    account = %account,
-                    err = %err
-                );
-                continue;
-            }
-        };
-
-        for entry in entries.flatten() {
-            let Ok(group_path) = Utf8PathBuf::try_from(entry.path()) else {
-                continue;
-            };
-            let Some(group_id) = group_path.file_name().map(ToOwned::to_owned) else {
-                continue;
-            };
-            if let Some(owner) =
-                scan_group(root, account, &group_id, thread_id, &mut fallback_budget)
-            {
+        for group_id in group_ids(root, account, unreadable) {
+            if let Some(owner) = scan_group(
+                root,
+                account,
+                &group_id,
+                thread_id,
+                &mut fallback_budget,
+                unreadable,
+            ) {
                 return Some(owner);
             }
         }
@@ -52,14 +80,32 @@ pub(crate) fn find_owner(
     None
 }
 
-pub(crate) fn owner_has_thread(
+fn group_ids(root: &Utf8Path, account: &AccountId, unreadable: &mut Unreadable) -> Vec<String> {
+    let groups_dir = root.join("accounts").join(account.as_str()).join("groups");
+    unreadable
+        .read_dir(&groups_dir)
+        .into_iter()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
+}
+
+/// Find the rollout of a conversation in one group of one account.
+pub(crate) fn find_in_group(
     root: &Utf8Path,
     account: &AccountId,
     group_id: &str,
     thread_id: &str,
-) -> bool {
+    unreadable: &mut Unreadable,
+) -> Option<RolloutOwner> {
     let mut fallback_budget = MAX_FALLBACK_FILES;
-    scan_group(root, account, group_id, thread_id, &mut fallback_budget).is_some()
+    scan_group(
+        root,
+        account,
+        group_id,
+        thread_id,
+        &mut fallback_budget,
+        unreadable,
+    )
 }
 
 fn scan_group(
@@ -68,127 +114,189 @@ fn scan_group(
     group_id: &str,
     thread_id: &str,
     fallback_budget: &mut usize,
+    unreadable: &mut Unreadable,
 ) -> Option<RolloutOwner> {
-    let session_dir = root
-        .join("accounts")
-        .join(account.as_str())
-        .join("groups")
-        .join(group_id);
-    let sessions_root = session_dir.join("sessions");
-    if !sessions_root.exists() {
-        return None;
-    }
-
-    walk_sessions(&sessions_root, &mut |path| {
-        let name = path.file_name()?;
-        if !name.starts_with("rollout-")
-            || !std::path::Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-        {
-            return None;
-        }
-        if filename_matches_thread(name, thread_id) {
+    let session_dir = group_dir(root, account, group_id);
+    // Active rollouts stand in date folders, archived ones directly in theirs.
+    for (folder, depth, archived) in [("sessions", 3, false), ("archived_sessions", 0, true)] {
+        let found = walk(&session_dir.join(folder), depth, unreadable, &mut |path| {
+            is_rollout_of(path, thread_id, fallback_budget)
+        });
+        if let Some(rollout_path) = found {
             return Some(RolloutOwner {
                 account: account.clone(),
                 group_id: group_id.to_owned(),
-                session_dir: session_dir.clone(),
-                rollout_path: path,
+                session_dir,
+                rollout_path,
+                archived,
             });
-        }
-        if *fallback_budget == 0 {
-            return None;
-        }
-        *fallback_budget -= 1;
-        file_contains_thread_id(&path, thread_id).then(|| RolloutOwner {
-            account: account.clone(),
-            group_id: group_id.to_owned(),
-            session_dir: session_dir.clone(),
-            rollout_path: path,
-        })
-    })
-}
-
-fn walk_sessions(
-    sessions_root: &Utf8Path,
-    on_file: &mut impl FnMut(Utf8PathBuf) -> Option<RolloutOwner>,
-) -> Option<RolloutOwner> {
-    let years = match std::fs::read_dir(sessions_root.as_std_path()) {
-        Ok(entries) => entries,
-        Err(err) => {
-            tracing::debug!(
-                op = "rollout_scan.read_years",
-                path = %sessions_root,
-                err = %err
-            );
-            return None;
-        }
-    };
-
-    for year in years.flatten() {
-        let Ok(year_path) = Utf8PathBuf::try_from(year.path()) else {
-            continue;
-        };
-        let months = match std::fs::read_dir(year_path.as_std_path()) {
-            Ok(entries) => entries,
-            Err(err) => {
-                tracing::debug!(op = "rollout_scan.read_months", path = %year_path, err = %err);
-                continue;
-            }
-        };
-        for month in months.flatten() {
-            let Ok(month_path) = Utf8PathBuf::try_from(month.path()) else {
-                continue;
-            };
-            let days = match std::fs::read_dir(month_path.as_std_path()) {
-                Ok(entries) => entries,
-                Err(err) => {
-                    tracing::debug!(op = "rollout_scan.read_days", path = %month_path, err = %err);
-                    continue;
-                }
-            };
-            for day in days.flatten() {
-                let Ok(day_path) = Utf8PathBuf::try_from(day.path()) else {
-                    continue;
-                };
-                let files = match std::fs::read_dir(day_path.as_std_path()) {
-                    Ok(entries) => entries,
-                    Err(err) => {
-                        tracing::debug!(
-                            op = "rollout_scan.read_files",
-                            path = %day_path,
-                            err = %err
-                        );
-                        continue;
-                    }
-                };
-                for file in files.flatten() {
-                    let Ok(file_path) = Utf8PathBuf::try_from(file.path()) else {
-                        continue;
-                    };
-                    if let Some(owner) = on_file(file_path) {
-                        return Some(owner);
-                    }
-                }
-            }
         }
     }
     None
 }
 
-/// Exact filename match. Codex names rollouts `rollout-<date>-<session-uuid>.jsonl`
-/// where `<session-uuid>` is the thread id. The id must be the complete trailing
-/// segment (preceded by `-`), so a truncated/mistyped id cannot substring-match a
-/// longer, unrelated UUID and recover the wrong owner.
-fn filename_matches_thread(name: &str, thread_id: &str) -> bool {
-    let Some(stem) = name
-        .strip_suffix(".jsonl")
-        .or_else(|| name.strip_suffix(".JSONL"))
-    else {
+fn group_dir(root: &Utf8Path, account: &AccountId, group_id: &str) -> Utf8PathBuf {
+    root.join("accounts")
+        .join(account.as_str())
+        .join("groups")
+        .join(group_id)
+}
+
+/// Return the first file that matches, `depth` folders below `dir`.
+fn walk(
+    dir: &Utf8Path,
+    depth: usize,
+    unreadable: &mut Unreadable,
+    matches: &mut impl FnMut(&Utf8Path) -> bool,
+) -> Option<Utf8PathBuf> {
+    for entry in unreadable.read_dir(dir) {
+        let Ok(path) = Utf8PathBuf::try_from(entry.path()) else {
+            continue;
+        };
+        if depth > 0 {
+            if let Some(found) = walk(&path, depth - 1, unreadable, matches) {
+                return Some(found);
+            }
+        } else if matches(&path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn is_rollout_of(path: &Utf8Path, thread_id: &str, fallback_budget: &mut usize) -> bool {
+    let Some((name, compressed)) = path.file_name().and_then(rollout_name) else {
         return false;
     };
-    stem.strip_suffix(thread_id)
+    // Codex ends the name with the id. The contents of such a file can hold the
+    // id of another conversation, so only the name counts.
+    if let Some(own_id) = trailing_uuid(name) {
+        return own_id == thread_id;
+    }
+    // Exact trailing segment, so a truncated or mistyped id cannot match.
+    if name
+        .strip_suffix(thread_id)
         .is_some_and(|prefix| prefix.ends_with('-'))
+    {
+        return true;
+    }
+    if compressed || *fallback_budget == 0 {
+        return false;
+    }
+    *fallback_budget -= 1;
+    file_contains_thread_id(path, thread_id)
+}
+
+/// The name of a rollout without its extension, and whether codex compressed it.
+fn rollout_name(file_name: &str) -> Option<(&str, bool)> {
+    if !file_name.starts_with("rollout-") {
+        return None;
+    }
+    if let Some(name) = file_name.strip_suffix(".jsonl.zst") {
+        return Some((name, true));
+    }
+    file_name
+        .strip_suffix(".jsonl")
+        .or_else(|| file_name.strip_suffix(".JSONL"))
+        .map(|name| (name, false))
+}
+
+fn trailing_uuid(name: &str) -> Option<&str> {
+    let id = name.get(name.len().checked_sub(UUID_LEN)?..)?;
+    is_uuid(id).then_some(id)
+}
+
+const UUID_LEN: usize = 36;
+
+/// Codex reads a text of this form as an id and any other text as a name.
+pub(crate) fn is_uuid(text: &str) -> bool {
+    text.len() == UUID_LEN
+        && text.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+/// A conversation that has the wanted name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NamedThread {
+    pub(crate) thread_id: String,
+    pub(crate) account: AccountId,
+    pub(crate) group_id: String,
+}
+
+/// Find every conversation whose current name is `name`, one entry per id.
+///
+/// Codex appends a line to `session_index.jsonl` at each rename, so the last
+/// line of an id holds its current name.
+pub(crate) fn find_by_name(
+    root: &Utf8Path,
+    account_ids: &[AccountId],
+    name: &str,
+    unreadable: &mut Unreadable,
+) -> Vec<NamedThread> {
+    let mut found: Vec<NamedThread> = Vec::new();
+    for account in account_ids {
+        for group_id in group_ids(root, account, unreadable) {
+            let index = group_dir(root, account, &group_id).join("session_index.jsonl");
+            for thread_id in ids_with_name(&index, name, unreadable) {
+                let thread = NamedThread {
+                    thread_id,
+                    account: account.clone(),
+                    group_id: group_id.clone(),
+                };
+                match found
+                    .iter_mut()
+                    .find(|known| known.thread_id == thread.thread_id)
+                {
+                    None => found.push(thread),
+                    // Two indexes hold the id. The rollout shows the owner.
+                    Some(known) if !has_rollout(root, known) && has_rollout(root, &thread) => {
+                        *known = thread;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    found
+}
+
+fn has_rollout(root: &Utf8Path, thread: &NamedThread) -> bool {
+    find_in_group(
+        root,
+        &thread.account,
+        &thread.group_id,
+        &thread.thread_id,
+        &mut Unreadable::default(),
+    )
+    .is_some()
+}
+
+fn ids_with_name(index: &Utf8Path, name: &str, unreadable: &mut Unreadable) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        id: String,
+        thread_name: String,
+    }
+
+    let bytes = match std::fs::read(index.as_std_path()) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            unreadable.note(index, err);
+            return Vec::new();
+        }
+    };
+    let mut names = std::collections::BTreeMap::new();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if let Ok(line) = serde_json::from_slice::<Line>(line) {
+            names.insert(line.id, line.thread_name);
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|(id, current)| (current == name).then_some(id))
+        .collect()
 }
 
 fn file_contains_thread_id(path: &Utf8Path, thread_id: &str) -> bool {
@@ -215,6 +323,14 @@ fn file_contains_thread_id(path: &Utf8Path, thread_id: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn find_owner(root: &Utf8Path, accounts: &[AccountId], id: &str) -> Option<RolloutOwner> {
+        super::find_owner(root, accounts, id, &mut Unreadable::default())
+    }
+
+    fn find_by_name(root: &Utf8Path, accounts: &[AccountId], name: &str) -> Vec<NamedThread> {
+        super::find_by_name(root, accounts, name, &mut Unreadable::default())
+    }
 
     fn utf8(path: std::path::PathBuf) -> Utf8PathBuf {
         Utf8PathBuf::try_from(path).unwrap()
@@ -288,13 +404,16 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_or_malformed_dirs_are_skipped() {
+    fn malformed_dirs_are_skipped() {
         let tmp = tempfile::tempdir().unwrap();
         let root = utf8(tmp.path().to_path_buf());
         let bad = root.join("accounts/work/groups/stable/sessions/2026/06");
         std::fs::create_dir_all(bad.as_std_path()).unwrap();
         std::fs::write(bad.join("03").as_std_path(), "not a dir").unwrap();
-        assert!(find_owner(&root, &["work".parse().unwrap()], "missing").is_none());
+        let mut unreadable = Unreadable::default();
+        let accounts = ["work".parse().unwrap()];
+        assert!(super::find_owner(&root, &accounts, "missing", &mut unreadable).is_none());
+        assert!(unreadable.0.is_none(), "a stray file hides no conversation");
     }
 
     #[test]
@@ -338,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_has_thread_checks_single_group() {
+    fn find_in_group_checks_single_group() {
         let tmp = tempfile::tempdir().unwrap();
         let root = utf8(tmp.path().to_path_buf());
         plant_rollout(
@@ -349,7 +468,144 @@ mod tests {
             "{}\n",
         );
         let account: AccountId = "work".parse().unwrap();
-        assert!(owner_has_thread(&root, &account, "stable", "owned"));
-        assert!(!owner_has_thread(&root, &account, "other", "owned"));
+        assert!(
+            find_in_group(
+                &root,
+                &account,
+                "stable",
+                "owned",
+                &mut Unreadable::default()
+            )
+            .is_some()
+        );
+        assert!(
+            find_in_group(
+                &root,
+                &account,
+                "other",
+                "owned",
+                &mut Unreadable::default()
+            )
+            .is_none()
+        );
+    }
+
+    const ID: &str = "019e8e4f-8428-70d3-8f18-d263b73f739d";
+    const OTHER_ID: &str = "019e8e50-8428-70d3-8f18-d263b73f7300";
+
+    #[test]
+    fn finds_compressed_rollout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8(tmp.path().to_path_buf());
+        plant_rollout(
+            &root,
+            "work",
+            "stable",
+            &format!("rollout-2026-06-03T10-00-00-{ID}.jsonl.zst"),
+            "",
+        );
+        let owner = find_owner(&root, &["work".parse().unwrap()], ID).unwrap();
+        assert_eq!(owner.group_id, "stable");
+        assert!(!owner.archived);
+    }
+
+    #[test]
+    fn finds_archived_rollout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8(tmp.path().to_path_buf());
+        let dir = root.join("accounts/work/groups/stable/archived_sessions");
+        std::fs::create_dir_all(dir.as_std_path()).unwrap();
+        let file = dir.join(format!("rollout-2026-06-03T10-00-00-{ID}.jsonl"));
+        std::fs::write(file.as_std_path(), "{}\n").unwrap();
+        let owner = find_owner(&root, &["work".parse().unwrap()], ID).unwrap();
+        assert_eq!(owner.rollout_path, file);
+        assert!(owner.archived);
+    }
+
+    #[test]
+    fn contents_of_another_conversation_do_not_match() {
+        // A fork records the id of its parent, and the role of a message is a
+        // quoted text like a name.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8(tmp.path().to_path_buf());
+        plant_rollout(
+            &root,
+            "work",
+            "stable",
+            &format!("rollout-2026-06-03T10-00-00-{OTHER_ID}.jsonl"),
+            &format!("{{\"forked_from_id\":\"{ID}\",\"role\":\"user\"}}\n"),
+        );
+        let accounts = ["work".parse().unwrap()];
+        assert!(find_owner(&root, &accounts, ID).is_none());
+        assert!(find_owner(&root, &accounts, "user").is_none());
+        // The last segment of an id is no id.
+        assert!(find_owner(&root, &accounts, "d263b73f7300").is_none());
+    }
+
+    fn write_names(root: &Utf8Path, account: &str, group: &str, lines: &[(&str, &str)]) {
+        use std::fmt::Write as _;
+
+        let dir = root
+            .join("accounts")
+            .join(account)
+            .join("groups")
+            .join(group);
+        std::fs::create_dir_all(dir.as_std_path()).unwrap();
+        let mut text = String::from("not json\n");
+        for (id, name) in lines {
+            writeln!(
+                text,
+                "{{\"id\":\"{id}\",\"thread_name\":\"{name}\",\"updated_at\":\"x\"}}"
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("session_index.jsonl").as_std_path(), text).unwrap();
+    }
+
+    #[test]
+    fn find_by_name_reads_the_last_name_of_each_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8(tmp.path().to_path_buf());
+        write_names(
+            &root,
+            "work",
+            "stable",
+            &[(ID, "old"), (OTHER_ID, "new"), (ID, "new")],
+        );
+        let accounts = ["work".parse().unwrap()];
+        assert_eq!(find_by_name(&root, &accounts, "old").len(), 0);
+        let ids: Vec<_> = find_by_name(&root, &accounts, "new")
+            .into_iter()
+            .map(|thread| thread.thread_id)
+            .collect();
+        assert_eq!(ids, [ID, OTHER_ID]);
+    }
+
+    #[test]
+    fn find_by_name_takes_the_group_with_the_rollout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8(tmp.path().to_path_buf());
+        for account in ["a", "b", "c"] {
+            write_names(&root, account, "stable", &[(ID, "talk")]);
+        }
+        plant_rollout(&root, "b", "stable", &format!("rollout-{ID}.jsonl"), "{}\n");
+        let accounts = ["a", "b", "c"].map(|account| account.parse().unwrap());
+        assert_eq!(
+            find_by_name(&root, &accounts, "talk"),
+            [NamedThread {
+                thread_id: ID.to_owned(),
+                account: "b".parse().unwrap(),
+                group_id: "stable".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn is_uuid_accepts_only_the_form_of_an_id() {
+        assert!(is_uuid(ID));
+        assert!(!is_uuid(""));
+        assert!(!is_uuid("my-talk"));
+        assert!(!is_uuid(&ID[1..]));
+        assert!(!is_uuid(&ID.replace('-', "a")));
     }
 }

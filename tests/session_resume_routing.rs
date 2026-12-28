@@ -278,10 +278,8 @@ fn owner_missing_returns_classified_error_with_recent_candidates() {
         "resume child should not spawn on missing owner"
     );
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("account: no rollout for thread thread-missing"));
-    assert!(
-        stderr.contains("not found in the thread index or any registered account's rollout store")
-    );
+    assert!(stderr.contains("account: no conversation `thread-missing`"));
+    assert!(stderr.contains("no registered account has a conversation with this id or name"));
     assert!(stderr.contains("recent threads:"));
     assert!(stderr.contains("known-2 (default"));
     assert!(!stderr.contains("auto-selection enabled"));
@@ -316,14 +314,18 @@ fn pinned_resume_missing_rollout_is_classified() {
     env.seed_account("work", "{\"token\":\"work\"}\n");
     let thread_id = "thread-no-rollout";
     write_thread_index_entry(&env, thread_id, "work", "stable-test");
+    write_rollout_for(&env, "work", "stable-test", thread_id);
+    // The rollout disappears after the wrapper looked for it.
+    let child = env.make_fake_codex_in_dir(
+        "rollout-removed",
+        "#!/usr/bin/env bash\n[ \"$1\" = --version ] && exit 0\n\
+        rm -r \"$CODEX_HOME/sessions\"\necho 'no rollout found' >&2\nexit 2\n",
+    );
 
     let assert = env
         .cmd()
         .env("CODEX_SESSION_GROUP", "stable-test")
-        .env(
-            "CODEX_SESSION_CHILD_BIN",
-            fixture_path("fake-codex-resume.sh"),
-        )
+        .env("CODEX_SESSION_CHILD_BIN", child.join("codex"))
         .args(["exec", "resume", thread_id])
         .assert()
         .failure()
@@ -437,7 +439,7 @@ fn resume_pin_override_emits_styled_warning() {
     assert!(stderr.contains(&format!(
         "warning: --account 'personal' ignored; thread {thread_id} owned by work"
     )));
-    assert!(stderr.contains("resume always pins to owner"));
+    assert!(stderr.contains("a conversation always runs in the account of its owner"));
 }
 
 #[test]

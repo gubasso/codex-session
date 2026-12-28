@@ -1,247 +1,352 @@
-//! Resume path of the pass-through command.
+//! Conversation path of the pass-through command.
 //!
-//! What this is: detection of a resume in the argv and its routing to the
-//! account and the group that own the thread.
+//! What this is: routing of a command that names a conversation to the
+//! account and the group that own it.
 //! What this is not: preparation or run of the child.
 #![allow(clippy::missing_errors_doc, clippy::result_large_err)]
 
 use super::launch::{current_cwd, prepare_invocation, run_once};
 use super::{SignalSession, has_json_flag, is_interactive_passthrough};
+use crate::cli::conversation::{self, Target};
 use crate::clock::now_unix;
+use crate::services::account::error::ConversationMatch;
+use crate::services::account::resolver::{AccountResolutionSource, ResolvedAccount};
+use crate::services::account::{AccountError, AccountId};
+use crate::services::session::{group_id::GroupId, rollout_scan, thread_index};
 
-fn rewrite_last_to_id(argv: &[std::ffi::OsString], thread_id: &str) -> Vec<std::ffi::OsString> {
-    let mut result = Vec::with_capacity(argv.len());
-    let mut replaced = false;
-    for arg in argv {
-        match arg.to_str() {
-            Some("--last" | "--all") if !replaced => {
-                result.push(std::ffi::OsString::from(thread_id));
-                replaced = true;
-            }
-            Some("--all-groups") => {
-                // Strip: wrapper-only flag, not forwarded to codex
-            }
-            _ => result.push(arg.clone()),
-        }
-    }
-    result
-}
-
-struct ResumeResolution {
-    resolved: crate::services::account::resolver::ResolvedAccount,
-    thread_id: String,
+/// The account and the group that own a conversation.
+struct Owner {
+    resolved: ResolvedAccount,
     group_id: String,
-    recovered_from_scan: bool,
-    /// When the owner was recovered via rollout scan (index miss), the entry to
-    /// backfill into the thread index. Persisted only on the real execution
-    /// path — never under `--dry-run`, which must not mutate on-disk state.
-    recovered_entry: Option<crate::services::session::thread_index::ThreadEntry>,
+    thread_id: String,
+    /// The entry that the thread index misses. Only a real run that resumes the
+    /// conversation writes it, never a `--dry-run`.
+    missing_entry: Option<thread_index::ThreadEntry>,
 }
 
-#[allow(clippy::too_many_lines)]
-fn resolve_resume_account(
-    ctx: &crate::context::AppContext,
-    intent: &ResumeIntent,
-) -> Result<ResumeResolution, crate::error::AppError> {
-    use crate::services::account::resolver::{AccountResolutionSource, ResolvedAccount};
+impl Owner {
+    fn from_index(entry: thread_index::ThreadEntry) -> Result<Self, crate::error::AppError> {
+        let malformed = |what: &str, value: &str, reason: &str| {
+            anyhow::anyhow!(
+                "thread index entry for `{}` contains malformed {what} `{value}`: {reason}",
+                entry.thread_id,
+            )
+        };
+        let id: AccountId = entry
+            .account
+            .parse()
+            .map_err(|reason: String| malformed("account", &entry.account, &reason))?;
+        // With a malformed group, the launch falls back to the current one.
+        entry
+            .group_id
+            .parse::<GroupId>()
+            .map_err(|reason| malformed("group", &entry.group_id, &reason))?;
+        Ok(Self {
+            resolved: ResolvedAccount {
+                id,
+                source: AccountResolutionSource::ThreadIndex,
+            },
+            group_id: entry.group_id,
+            thread_id: entry.thread_id,
+            missing_entry: None,
+        })
+    }
 
-    let state_dir = &ctx.config.paths.state_dir;
+    fn from_scan(
+        account: AccountId,
+        group_id: String,
+        thread_id: String,
+    ) -> Result<Self, crate::error::AppError> {
+        let missing_entry = Some(thread_index::ThreadEntry {
+            thread_id: thread_id.clone(),
+            account: account.to_string(),
+            group_id: group_id.clone(),
+            cwd: current_cwd()?,
+            created_at: thread_index::utc_now_rfc3339(),
+        });
+        Ok(Self {
+            resolved: ResolvedAccount {
+                id: account,
+                source: AccountResolutionSource::RolloutScan,
+            },
+            group_id,
+            thread_id,
+            missing_entry,
+        })
+    }
 
-    match intent {
-        ResumeIntent::ById(id) => {
-            if let Some(entry) = crate::services::session::thread_index::lookup(state_dir, id)? {
-                let account_id: crate::services::account::AccountId =
-                    entry.account.parse().map_err(|reason| {
-                        anyhow::anyhow!(
-                            "thread index entry for `{}` contains malformed account `{}`: {}",
-                            entry.thread_id,
-                            entry.account,
-                            reason
-                        )
-                    })?;
-                tracing::info!(
-                    op = "resume.resolve",
-                    thread_id = %entry.thread_id,
-                    account = %account_id,
-                    group_id = %entry.group_id,
-                    source = "thread-index",
-                );
-                return Ok(ResumeResolution {
-                    resolved: ResolvedAccount {
-                        id: account_id,
-                        source: AccountResolutionSource::ThreadIndex,
-                    },
-                    thread_id: entry.thread_id,
-                    group_id: entry.group_id,
-                    recovered_from_scan: false,
-                    recovered_entry: None,
-                });
-            }
+    /// A clean-up or a deletion can leave an index entry with no conversation.
+    /// Codex creates the rollout before it ends, and the wrapper writes the entry
+    /// after that, so a live conversation always passes.
+    fn has_rollout(
+        &self,
+        root: Option<&camino::Utf8Path>,
+        unreadable: &mut rollout_scan::Unreadable,
+    ) -> bool {
+        root.is_some_and(|root| {
+            rollout_scan::find_in_group(
+                root,
+                &self.resolved.id,
+                &self.group_id,
+                &self.thread_id,
+                unreadable,
+            )
+            .is_some()
+        })
+    }
 
-            let registry = crate::services::account::registry::Registry::from_config(&ctx.config);
-            let accounts = registry.list()?;
-            let account_ids: Vec<_> = accounts.into_iter().map(|entry| entry.id).collect();
-            let inspected = crate::services::session::dir::inspect_session_root(
-                ctx.config.paths.runtime_dir.as_deref(),
-                &ctx.config.paths.state_dir,
-            )?;
-            if !inspected.root_missing
-                && !inspected.accounts_subdir_missing
-                && let Some(owner) = crate::services::session::rollout_scan::find_owner(
-                    &inspected.root.path,
-                    &account_ids,
-                    id,
-                )
-            {
-                tracing::warn!(
-                    op = "resume.resolve",
-                    thread_id = %id,
-                    account = %owner.account,
-                    group_id = %owner.group_id,
-                    session_dir = %owner.session_dir,
-                    rollout_path = %owner.rollout_path,
-                    "recovered owner from rollout scan"
-                );
-                // Defer the user-facing warning and the index backfill to the
-                // real execution path in `run_resume`: under `--dry-run` we must
-                // not emit a "pinned resume" notice or mutate `thread-index.jsonl`.
-                let recovered_entry = crate::services::session::thread_index::ThreadEntry {
-                    thread_id: id.clone(),
-                    account: owner.account.to_string(),
-                    group_id: owner.group_id.clone(),
-                    cwd: current_cwd()?,
-                    created_at: crate::services::session::thread_index::utc_now_rfc3339(),
-                };
-                return Ok(ResumeResolution {
-                    resolved: ResolvedAccount {
-                        id: owner.account,
-                        source: AccountResolutionSource::RolloutScan,
-                    },
-                    thread_id: id.clone(),
-                    group_id: owner.group_id,
-                    recovered_from_scan: true,
-                    recovered_entry: Some(recovered_entry),
-                });
-            }
-
-            let recent = crate::services::session::thread_index::recent_entries(state_dir, 5)?
-                .into_iter()
-                .map(|entry| crate::services::account::error::ThreadCandidate {
-                    thread_id: entry.thread_id,
-                    account: entry.account,
-                    group_id: entry.group_id,
-                    created_at: entry.created_at,
-                })
-                .collect();
-            Err(crate::services::account::AccountError::ResumeOwnerMissing {
-                thread_id: id.clone(),
-                recent,
-            }
-            .into())
-        }
-        ResumeIntent::Last { all_groups } => {
-            let entry = if *all_groups {
-                crate::services::session::thread_index::last_any(state_dir)?
-            } else {
-                let group = crate::services::session::group_id::current(ctx)?;
-                crate::services::session::thread_index::last_for_group(
-                    state_dir,
-                    group.id.as_str(),
-                )?
-            };
-            let Some(entry) = entry else {
-                return Err(crate::services::account::AccountError::ResumeIndexEmpty {
-                    scope: if *all_groups {
-                        crate::services::account::error::ResumeIndexScope::AllGroups
-                    } else {
-                        crate::services::account::error::ResumeIndexScope::CurrentGroup
-                    },
-                }
-                .into());
-            };
-            let account_id: crate::services::account::AccountId =
-                entry.account.parse().map_err(|reason| {
-                    anyhow::anyhow!(
-                        "thread index entry for `{}` contains malformed account `{}`: {}",
-                        entry.thread_id,
-                        entry.account,
-                        reason
-                    )
-                })?;
-            Ok(ResumeResolution {
-                resolved: crate::services::account::resolver::ResolvedAccount {
-                    id: account_id,
-                    source:
-                        crate::services::account::resolver::AccountResolutionSource::ThreadIndex,
-                },
-                thread_id: entry.thread_id,
-                group_id: entry.group_id,
-                recovered_from_scan: false,
-                recovered_entry: None,
-            })
+    fn as_match(&self) -> ConversationMatch {
+        ConversationMatch {
+            thread_id: self.thread_id.clone(),
+            account: self.resolved.id.clone(),
+            group_id: self.group_id.clone(),
         }
     }
 }
 
+/// Find the owner of an id or a name, or fail. Never fall back to another
+/// account: codex looks only in its own `CODEX_HOME` there.
+fn find_owner(
+    ctx: &crate::context::AppContext,
+    conversation: &str,
+) -> Result<Owner, crate::error::AppError> {
+    // Codex accepts an id in capital letters and stores it in small ones.
+    let lower_case;
+    let conversation = if rollout_scan::is_uuid(conversation) {
+        lower_case = conversation.to_ascii_lowercase();
+        &lower_case
+    } else {
+        conversation
+    };
+    let state_dir = &ctx.config.paths.state_dir;
+    let root = session_root(ctx)?;
+    let mut unreadable = rollout_scan::Unreadable::default();
+    let indexed = thread_index::lookup(state_dir, conversation)?
+        .map(Owner::from_index)
+        .transpose()?;
+    let indexed = match indexed {
+        Some(owner) if owner.has_rollout(root.as_deref(), &mut unreadable) => return Ok(owner),
+        stale => stale,
+    };
+
+    let registry = crate::services::account::registry::Registry::from_config(&ctx.config);
+    if let Some(root) = root {
+        let accounts: Vec<_> = registry.list()?.into_iter().map(|entry| entry.id).collect();
+        if let Some(owner) =
+            rollout_scan::find_owner(&root, &accounts, conversation, &mut unreadable)
+        {
+            tracing::info!(
+                op = "resume.resolve",
+                thread_id = %conversation,
+                account = %owner.account,
+                group_id = %owner.group_id,
+                session_dir = %owner.session_dir,
+                rollout_path = %owner.rollout_path,
+                source = "rollout-scan",
+            );
+            return Owner::from_scan(owner.account, owner.group_id, conversation.to_owned());
+        }
+        if !rollout_scan::is_uuid(conversation)
+            && let Some(owner) =
+                find_named_owner(ctx, &root, &accounts, conversation, &mut unreadable)?
+        {
+            return Ok(owner);
+        }
+    }
+
+    if let Some(owner) = &indexed {
+        registry.expect_account_dir(&owner.resolved.id)?;
+    }
+    Err(owner_missing(ctx, conversation, indexed.is_some(), unreadable)?.into())
+}
+
+fn owner_missing(
+    ctx: &crate::context::AppContext,
+    conversation: &str,
+    gone: bool,
+    unreadable: rollout_scan::Unreadable,
+) -> Result<AccountError, crate::error::AppError> {
+    // The conversation is possibly there, so do not call it unknown or gone.
+    if let Some((path, source)) = unreadable.0 {
+        return Ok(AccountError::RegistryIo { path, source });
+    }
+    let recent = thread_index::recent_entries(&ctx.config.paths.state_dir, 5)?
+        .into_iter()
+        .filter(|entry| entry.thread_id != conversation)
+        .map(|entry| crate::services::account::error::ThreadCandidate {
+            thread_id: entry.thread_id,
+            account: entry.account,
+            group_id: entry.group_id,
+            created_at: entry.created_at,
+        })
+        .collect();
+    Ok(AccountError::ResumeOwnerMissing {
+        conversation: conversation.to_owned(),
+        gone,
+        recent,
+    })
+}
+
+fn find_named_owner(
+    ctx: &crate::context::AppContext,
+    root: &camino::Utf8Path,
+    accounts: &[AccountId],
+    name: &str,
+    unreadable: &mut rollout_scan::Unreadable,
+) -> Result<Option<Owner>, crate::error::AppError> {
+    let mut matches = rollout_scan::find_by_name(root, accounts, name, unreadable);
+    if matches.len() > 1 {
+        return Err(AccountError::ConversationAmbiguous {
+            name: name.to_owned(),
+            matches: matches
+                .into_iter()
+                .map(|thread| ConversationMatch {
+                    thread_id: thread.thread_id,
+                    account: thread.account,
+                    group_id: thread.group_id,
+                })
+                .collect(),
+        }
+        .into());
+    }
+    let Some(thread) = matches.pop() else {
+        return Ok(None);
+    };
+    tracing::info!(
+        op = "resume.resolve",
+        thread_id = %thread.thread_id,
+        account = %thread.account,
+        group_id = %thread.group_id,
+        source = "session-name",
+    );
+    let indexed = thread_index::lookup(&ctx.config.paths.state_dir, &thread.thread_id)?
+        .is_some_and(|entry| {
+            entry.account == thread.account.as_str() && entry.group_id == thread.group_id
+        });
+    let mut owner = Owner::from_scan(thread.account, thread.group_id, thread.thread_id)?;
+    if indexed {
+        owner.missing_entry = None;
+    }
+    Ok(Some(owner))
+}
+
+/// The folder that holds the groups of all accounts, if it exists.
+fn session_root(
+    ctx: &crate::context::AppContext,
+) -> Result<Option<camino::Utf8PathBuf>, crate::error::AppError> {
+    let inspected = crate::services::session::dir::inspect_session_root(
+        ctx.config.paths.runtime_dir.as_deref(),
+        &ctx.config.paths.state_dir,
+    )?;
+    Ok(
+        (!inspected.root_missing && !inspected.accounts_subdir_missing)
+            .then_some(inspected.root.path),
+    )
+}
+
+/// One command runs in one `CODEX_HOME`, so all its conversations need the
+/// same owner.
+fn find_common_owner(
+    ctx: &crate::context::AppContext,
+    conversations: &[String],
+) -> Result<Owner, crate::error::AppError> {
+    let mut owners = conversations
+        .iter()
+        .map(|conversation| find_owner(ctx, conversation))
+        .collect::<Result<Vec<_>, _>>()?;
+    let differ = owners.windows(2).any(|pair| {
+        pair[0].resolved.id != pair[1].resolved.id || pair[0].group_id != pair[1].group_id
+    });
+    if differ {
+        return Err(AccountError::ConversationOwnersDiffer {
+            matches: owners.iter().map(Owner::as_match).collect(),
+        }
+        .into());
+    }
+    if owners.is_empty() {
+        return Err(anyhow::anyhow!("the command names no conversation").into());
+    }
+    Ok(owners.swap_remove(0))
+}
+
+fn find_last_owner(
+    ctx: &crate::context::AppContext,
+    all_groups: bool,
+) -> Result<Owner, crate::error::AppError> {
+    let state_dir = &ctx.config.paths.state_dir;
+    let (entry, scope) = if all_groups {
+        (
+            thread_index::last_any(state_dir)?,
+            crate::services::account::error::ResumeIndexScope::AllGroups,
+        )
+    } else {
+        let group = crate::services::session::group_id::current(ctx)?;
+        (
+            thread_index::last_for_group(state_dir, group.id.as_str())?,
+            crate::services::account::error::ResumeIndexScope::CurrentGroup,
+        )
+    };
+    let Some(entry) = entry else {
+        return Err(AccountError::ResumeIndexEmpty { scope }.into());
+    };
+    let owner = Owner::from_index(entry)?;
+    crate::services::account::registry::Registry::from_config(&ctx.config)
+        .expect_account_dir(&owner.resolved.id)?;
+    let mut unreadable = rollout_scan::Unreadable::default();
+    if owner.has_rollout(session_root(ctx)?.as_deref(), &mut unreadable) {
+        Ok(owner)
+    } else {
+        Err(owner_missing(ctx, &owner.thread_id, true, unreadable)?.into())
+    }
+}
+
+/// Run a command in the account and the group of the conversation it names.
 pub(super) fn run_resume(
     ctx: &crate::context::AppContext,
     argv: &[std::ffi::OsString],
-    intent: &ResumeIntent,
+    target: &Target,
 ) -> Result<i32, crate::error::AppError> {
-    tracing::info!(op = "resume", status = "start", ?intent);
+    tracing::info!(op = "resume", status = "start", ?target);
 
-    let ResumeResolution {
-        resolved,
-        thread_id,
-        group_id: original_group_id,
-        recovered_from_scan,
-        recovered_entry,
-    } = resolve_resume_account(ctx, intent)?;
-
-    // Resume is owner-bound (F16): an explicit `--account`/env pin cannot move
-    // a thread to another account, so a disagreeing pin is overridden. Say so
-    // instead of silently dropping the flag.
-    if let crate::services::account::resolver::AccountIntent::Pinned { id: pinned, .. } =
-        crate::services::account::resolver::intent(ctx)?
-        && pinned != resolved.id
-    {
-        ctx.ui.write_warning(&format!(
-            "warning: --account '{pinned}' ignored; thread {thread_id} owned by {} \
-            (resume always pins to owner)",
-            resolved.id
-        ))?;
-        tracing::warn!(
-            op = "resume",
-            pinned = %pinned,
-            owner = %resolved.id,
-            "explicit account pin overridden by thread owner"
-        );
-    }
-
-    let effective_argv = match intent {
-        ResumeIntent::Last { .. } => rewrite_last_to_id(argv, &thread_id),
-        ResumeIntent::ById(_) => argv.to_vec(),
+    let command = conversation::command(argv);
+    let starts_turn = command.is_some_and(conversation::Command::starts_turn);
+    let (owner, effective_argv) = match target {
+        Target::None => return Err(anyhow::anyhow!("the command names no conversation").into()),
+        Target::Last { all_groups } => {
+            let owner = find_last_owner(ctx, *all_groups)?;
+            let argv = conversation::last_to_id(argv, &owner.thread_id);
+            (owner, argv)
+        }
+        Target::Named(conversations) => {
+            let owner = find_common_owner(ctx, conversations)?;
+            let argv = conversation::name_to_id(argv, &owner.thread_id);
+            (owner, argv)
+        }
     };
-    let gid_override = Some(original_group_id.as_str());
+    let Owner {
+        resolved,
+        group_id,
+        thread_id,
+        missing_entry,
+    } = owner;
+    warn_ignored_pin(ctx, &thread_id, &resolved.id)?;
 
-    let registry = crate::services::account::registry::Registry::from_config(&ctx.config);
-
-    // The resume path bypasses `gate::ensure`, so mirror its auth assessment
+    // This path bypasses `gate::ensure`, so mirror its auth assessment
     // here (see `gate::assess`): first confirm the owner account still exists
     // (stale index / rollout data can resolve to a removed account → `NotFound`
     // with a real remediation), then check the auth seed. A bare seed
     // `.exists()` check alone would misreport a deleted account as `AuthMissing`
     // and hint `account refresh <name>` for an account that no longer exists.
+    let registry = crate::services::account::registry::Registry::from_config(&ctx.config);
     registry.expect_account_dir(&resolved.id)?;
     let seed = registry.group_auth_seed_path(&resolved.id);
     if !seed.as_std_path().exists() {
-        return Err(
-            crate::services::account::AccountError::AuthMissing { name: resolved.id }.into(),
-        );
+        return Err(AccountError::AuthMissing { name: resolved.id }.into());
     }
 
-    if let Some(owner) = resume_preflight_block(ctx, &registry, &resolved)? {
-        return Err(crate::services::account::AccountError::ResumeBlocked {
+    // The other commands start no turn, so the quota does not matter to them.
+    if starts_turn && let Some(owner) = resume_preflight_block(ctx, &registry, &resolved)? {
+        return Err(AccountError::ResumeBlocked {
             thread_id,
             owner,
             others: resume_other_lines(ctx, &registry, &resolved.id)?,
@@ -250,33 +355,15 @@ pub(super) fn run_resume(
     }
 
     if ctx.global.dry_run {
-        let prepared = prepare_invocation(ctx, &effective_argv, &resolved, gid_override)?;
-        let dry_ctx = crate::domain::child_invocation::DryRunContext {
-            account: resolved.id.to_string(),
-            account_source: crate::services::account::resolver::source_label(resolved.source)
-                .to_owned(),
-        };
-        ctx.ui.write_dry_run(
-            &crate::domain::child_invocation::dry_run_report_with_context(
-                &prepared.invocation,
-                Some(&dry_ctx),
-            ),
-        )?;
-        tracing::info!(
-            op = "resume",
-            status = "ok",
-            outcome = if recovered_from_scan {
-                "dry-run-scan-recovery"
-            } else {
-                "dry-run"
-            }
-        );
-        return Ok(0);
+        return write_dry_run(ctx, &effective_argv, &resolved, &group_id);
     }
 
-    // Real execution only (never under `--dry-run`): announce the rollout-scan
-    // recovery and backfill the thread index so the next resume is a clean hit.
-    if let Some(entry) = recovered_entry {
+    // Real execution only (never under `--dry-run`): announce the recovery and
+    // backfill the thread index so the next resume is a clean hit. The last
+    // entry is what `--last` resumes, so only a resume adds one.
+    if let Some(entry) = missing_entry
+        && command.is_some_and(conversation::Command::resumes)
+    {
         announce_and_backfill_recovery(ctx, &thread_id, &resolved.id, &entry)?;
     }
 
@@ -288,16 +375,17 @@ pub(super) fn run_resume(
         &resolved,
         &session,
         !interactive,
-        gid_override,
+        Some(&group_id),
         None,
     )?;
-    if !interactive
+    if starts_turn
+        && !interactive
         && let Some(err) = resume_blocked_from_live_rate_limit(
             ctx,
             &registry,
             &resolved,
             &thread_id,
-            &original_group_id,
+            &group_id,
             exit_code,
             has_json_flag(&effective_argv),
             &stdout,
@@ -307,6 +395,53 @@ pub(super) fn run_resume(
         return Err(err.into());
     }
     Ok(exit_code)
+}
+
+/// A conversation is bound to its account (F16), so an explicit `--account` or
+/// environment pin cannot move it. Say so instead of silently dropping the pin.
+fn warn_ignored_pin(
+    ctx: &crate::context::AppContext,
+    thread_id: &str,
+    owner: &AccountId,
+) -> Result<(), crate::error::AppError> {
+    if let crate::services::account::resolver::AccountIntent::Pinned { id: pinned, .. } =
+        crate::services::account::resolver::intent(ctx)?
+        && pinned != *owner
+    {
+        ctx.ui.write_warning(&format!(
+            "warning: --account '{pinned}' ignored; thread {thread_id} owned by {owner} \
+            (a conversation always runs in the account of its owner)"
+        ))?;
+        tracing::warn!(
+            op = "resume",
+            pinned = %pinned,
+            owner = %owner,
+            "explicit account pin overridden by thread owner"
+        );
+    }
+    Ok(())
+}
+
+fn write_dry_run(
+    ctx: &crate::context::AppContext,
+    argv: &[std::ffi::OsString],
+    resolved: &ResolvedAccount,
+    group_id: &str,
+) -> Result<i32, crate::error::AppError> {
+    let prepared = prepare_invocation(ctx, argv, resolved, Some(group_id))?;
+    let dry_ctx = crate::domain::child_invocation::DryRunContext {
+        account: resolved.id.to_string(),
+        account_source: crate::services::account::resolver::source_label(resolved.source)
+            .to_owned(),
+    };
+    ctx.ui.write_dry_run(
+        &crate::domain::child_invocation::dry_run_report_with_context(
+            &prepared.invocation,
+            Some(&dry_ctx),
+        ),
+    )?;
+    tracing::info!(op = "resume", status = "ok", outcome = "dry-run");
+    Ok(0)
 }
 
 /// On the real (non-dry-run) execution path, emit the rollout-scan recovery
@@ -392,23 +527,24 @@ fn resume_blocked_from_live_rate_limit(
             ));
         }
         crate::services::account::failover::Category::NoRolloutFound => {
-            let inspected = crate::services::session::dir::inspect_session_root(
-                ctx.config.paths.runtime_dir.as_deref(),
-                &ctx.config.paths.state_dir,
-            )?;
-            let has_local_rollout = !inspected.root_missing
-                && !inspected.accounts_subdir_missing
-                && crate::services::session::rollout_scan::owner_has_thread(
-                    &inspected.root.path,
+            let rollout = session_root(ctx)?.and_then(|root| {
+                rollout_scan::find_in_group(
+                    &root,
                     &resolved.id,
                     group_id,
                     thread_id,
-                );
+                    &mut rollout_scan::Unreadable::default(),
+                )
+            });
+            // Codex refuses an archived conversation and says how to restore it.
+            if rollout.as_ref().is_some_and(|rollout| rollout.archived) {
+                return Ok(None);
+            }
             return Ok(Some(
                 crate::services::account::AccountError::ResumeNoRollout {
                     thread_id: thread_id.to_owned(),
                     owner: resolved.id.clone(),
-                    reason: if has_local_rollout {
+                    reason: if rollout.is_some() {
                         crate::services::account::error::ResumeNoRolloutReason::SandboxMismatch
                     } else {
                         crate::services::account::error::ResumeNoRolloutReason::RolloutMissing
@@ -528,302 +664,4 @@ fn resume_other_lines(
         ));
     }
     Ok(lines)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum ResumeIntent {
-    ById(String),
-    Last { all_groups: bool },
-}
-
-pub(super) fn detect_resume(argv: &[std::ffi::OsString]) -> Option<ResumeIntent> {
-    let strs: Vec<Option<&str>> = argv.iter().map(|a| a.to_str()).collect();
-
-    // Locate the `resume` subcommand and the tokens that follow it.
-    //
-    // Two accepted argv shapes:
-    //   * `resume <...>` — bare resume (first token).
-    //   * `exec [exec-opts...] resume <...>` — resume nested under `exec`,
-    //     with optional `exec`-level options (e.g. `--profile implementation`)
-    //     between `exec` and `resume`. The `prex` stage-3 invocation uses this
-    //     shape, so it must reach the owner-pinning resume router rather than
-    //     falling through to normal pass-through.
-    //
-    // Tokens between `exec` and `resume` are only allowed to be option flags
-    // (or their values); a bare positional there means this is not a resume we
-    // own (e.g. `exec status resume`).
-    let rest: &[Option<&str>] = match strs.first().copied().flatten() {
-        Some("resume") => &strs[1..],
-        Some("exec") => {
-            let resume_idx = strs[1..].iter().position(|t| *t == Some("resume"))? + 1;
-            if !exec_opts_only(&strs[1..resume_idx]) {
-                return None;
-            }
-            &strs[resume_idx + 1..]
-        }
-        _ => return None,
-    };
-
-    match rest {
-        // resume --last --all-groups [...] | resume --all [...]
-        [Some("--last"), Some("--all-groups"), ..] | [Some("--all"), ..] => {
-            Some(ResumeIntent::Last { all_groups: true })
-        }
-        // resume --last [...]
-        [Some("--last"), ..] => Some(ResumeIntent::Last { all_groups: false }),
-        // resume <SESSION_ID> [...]
-        [Some(id), ..] if !id.starts_with('-') => Some(ResumeIntent::ById((*id).to_owned())),
-        _ => None,
-    }
-}
-
-/// Returns `true` if every token between `exec` and `resume` is an option
-/// flag or an option value (i.e. no bare positional). A leading non-flag
-/// token (other than a flag's value) means the argv is not an `exec … resume`
-/// we should intercept.
-fn exec_opts_only(between: &[Option<&str>]) -> bool {
-    let mut prev_was_flag_expecting_value = false;
-    for tok in between {
-        match tok {
-            Some(t) if t.starts_with('-') => {
-                // `--flag=value` carries its own value; a bare `--flag` may
-                // consume the next token as its value.
-                prev_was_flag_expecting_value = !t.contains('=');
-            }
-            // A value immediately following a flag is allowed.
-            _ if prev_was_flag_expecting_value => {
-                prev_was_flag_expecting_value = false;
-            }
-            // A bare positional that is not a flag value: not our resume.
-            _ => return false,
-        }
-    }
-    true
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-    use std::ffi::OsString;
-
-    #[test]
-    fn detect_resume_exec_resume_by_id() {
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("resume"),
-            OsString::from("abc123"),
-        ];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::ById("abc123".into()))
-        );
-    }
-
-    #[test]
-    fn detect_resume_exec_resume_last() {
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("resume"),
-            OsString::from("--last"),
-        ];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::Last { all_groups: false })
-        );
-    }
-
-    #[test]
-    fn detect_resume_exec_resume_last_all_groups() {
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("resume"),
-            OsString::from("--last"),
-            OsString::from("--all-groups"),
-        ];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::Last { all_groups: true })
-        );
-    }
-
-    #[test]
-    fn detect_resume_bare_resume_by_id() {
-        let argv = vec![OsString::from("resume"), OsString::from("abc123")];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::ById("abc123".into()))
-        );
-    }
-
-    #[test]
-    fn detect_resume_bare_resume_last() {
-        let argv = vec![OsString::from("resume"), OsString::from("--last")];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::Last { all_groups: false })
-        );
-    }
-
-    #[test]
-    fn detect_resume_bare_resume_all() {
-        let argv = vec![OsString::from("resume"), OsString::from("--all")];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::Last { all_groups: true })
-        );
-    }
-
-    #[test]
-    fn detect_resume_exec_resume_all() {
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("resume"),
-            OsString::from("--all"),
-        ];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::Last { all_groups: true })
-        );
-    }
-
-    #[test]
-    fn detect_resume_non_resume_returns_none() {
-        let argv = vec![OsString::from("exec"), OsString::from("status")];
-        assert_eq!(detect_resume(&argv), None);
-    }
-
-    #[test]
-    fn detect_resume_exec_profile_resume_by_id() {
-        // The prex stage-3 shape: `exec --profile implementation resume <id>`.
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("--profile"),
-            OsString::from("implementation"),
-            OsString::from("resume"),
-            OsString::from("abc123"),
-            OsString::from("--json"),
-        ];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::ById("abc123".into()))
-        );
-    }
-
-    #[test]
-    fn detect_resume_exec_profile_eq_resume_last() {
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("--profile=implementation"),
-            OsString::from("resume"),
-            OsString::from("--last"),
-        ];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::Last { all_groups: false })
-        );
-    }
-
-    #[test]
-    fn detect_resume_exec_profile_resume_all_groups() {
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("--profile"),
-            OsString::from("implementation"),
-            OsString::from("resume"),
-            OsString::from("--last"),
-            OsString::from("--all-groups"),
-        ];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::Last { all_groups: true })
-        );
-    }
-
-    #[test]
-    fn detect_resume_exec_positional_then_resume_returns_none() {
-        // A bare positional between `exec` and `resume` is not our resume.
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("status"),
-            OsString::from("resume"),
-            OsString::from("abc123"),
-        ];
-        assert_eq!(detect_resume(&argv), None);
-    }
-
-    #[test]
-    fn detect_resume_exec_resume_by_id_with_trailing_flags() {
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("resume"),
-            OsString::from("abc123"),
-            OsString::from("--json"),
-        ];
-        assert_eq!(
-            detect_resume(&argv),
-            Some(ResumeIntent::ById("abc123".into()))
-        );
-    }
-
-    #[test]
-    fn rewrite_last_to_id_replaces_last() {
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("resume"),
-            OsString::from("--last"),
-        ];
-        let rewritten = rewrite_last_to_id(&argv, "tid-1");
-        assert_eq!(
-            rewritten,
-            vec![
-                OsString::from("exec"),
-                OsString::from("resume"),
-                OsString::from("tid-1")
-            ]
-        );
-    }
-
-    #[test]
-    fn rewrite_last_to_id_strips_all_groups() {
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("resume"),
-            OsString::from("--last"),
-            OsString::from("--all-groups"),
-            OsString::from("--json"),
-        ];
-        let rewritten = rewrite_last_to_id(&argv, "tid-1");
-        assert_eq!(
-            rewritten,
-            vec![
-                OsString::from("exec"),
-                OsString::from("resume"),
-                OsString::from("tid-1"),
-                OsString::from("--json")
-            ]
-        );
-    }
-
-    #[test]
-    fn rewrite_last_to_id_preserves_non_last_argv() {
-        let argv = vec![
-            OsString::from("exec"),
-            OsString::from("resume"),
-            OsString::from("abc123"),
-            OsString::from("--json"),
-        ];
-        let rewritten = rewrite_last_to_id(&argv, "tid-1");
-        assert_eq!(rewritten, argv);
-    }
-
-    #[test]
-    fn rewrite_last_to_id_strips_bare_all() {
-        let argv = vec![OsString::from("resume"), OsString::from("--all")];
-        let rewritten = rewrite_last_to_id(&argv, "tid-1");
-        assert_eq!(
-            rewritten,
-            vec![OsString::from("resume"), OsString::from("tid-1")]
-        );
-    }
 }

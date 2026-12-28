@@ -64,8 +64,10 @@ codex-session exec resume --last --all-groups # last indexed one of all groups
 `--last` knows only the conversations of `exec --json` and the ones that you
 resumed through codex-session. It does not know a new conversation of the TUI.
 
-If the conversation is unknown, or if several conversations have the name, the
-command fails with exit code 75 and Codex does not start.
+If the conversation is unknown or no longer on disk, or if several conversations
+have the name, the command fails with exit code 75. If codex-session finds no owner
+and cannot read one of the folders that it searched, the command fails with exit
+code 74 and prints the path. Codex starts in neither case.
 [`docs/conversation-routing.md`](./docs/conversation-routing.md) lists each
 command and where it runs.
 
@@ -209,20 +211,20 @@ Reference: <https://developers.openai.com/codex/skills>
 
 ## Exit codes
 
-| Code  | Meaning                                                                                                            |
-| ----- | ------------------------------------------------------------------------------------------------------------------ |
-| `0`   | Success                                                                                                            |
-| `64`  | Usage / clap parse failure                                                                                         |
-| `65`  | Data error                                                                                                         |
-| `66`  | Missing required input                                                                                             |
-| `69`  | Service unavailable                                                                                                |
-| `70`  | Internal software error                                                                                            |
-| `74`  | Generic I/O failure or exec handoff failure                                                                        |
-| `75`  | Auth failure / all accounts exhausted, or a conversation that is unknown, ambiguous, or spread over several owners |
-| `77`  | Permission denied                                                                                                  |
-| `78`  | Configuration error                                                                                                |
-| `126` | Child resolved but is not executable                                                                               |
-| `127` | Child not found                                                                                                    |
+| Code  | Meaning                                                                                                                  |
+| ----- | ------------------------------------------------------------------------------------------------------------------------ |
+| `0`   | Success                                                                                                                  |
+| `64`  | Usage / clap parse failure                                                                                               |
+| `65`  | Data error                                                                                                               |
+| `66`  | Missing required input                                                                                                   |
+| `69`  | Service unavailable                                                                                                      |
+| `70`  | Internal software error                                                                                                  |
+| `74`  | Generic I/O failure, exec handoff failure, or a folder that cannot be read in the search for a conversation              |
+| `75`  | Auth failure / all accounts exhausted, or a conversation that is unknown, gone, ambiguous, or spread over several owners |
+| `77`  | Permission denied                                                                                                        |
+| `78`  | Configuration error                                                                                                      |
+| `126` | Child resolved but is not executable                                                                                     |
+| `127` | Child not found                                                                                                          |
 
 Exit codes are a stable user-facing contract (SoT: `src/error.rs`). Child
 exit codes are passed through as-is.

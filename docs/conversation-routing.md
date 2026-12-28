@@ -43,6 +43,8 @@ does not know that label, so the command fails and asks for the id.
 
 If several conversations have the same name, the command fails with exit code 75
 and lists the id, the account, and the group of each one. Pass one of the ids.
+This also covers `unarchive <name>` if an active conversation has the same name.
+Plain Codex accepts that command, because it looks only at archived conversations.
 
 `exec resume <name>` differs from plain Codex. Plain Codex accepts only a
 conversation of the current working directory, unless `--all` is set.

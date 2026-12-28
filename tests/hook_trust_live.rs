@@ -3,12 +3,14 @@
 //! It trusts a hook through `codex-session app-server`, with the same request
 //! as the `/hooks` screen of Codex, and lists the hooks again in another
 //! account and group. The hook must be `trusted` there, and `modified` after a
-//! change of its command.
+//! change of its command. A run of `codex-session exec` then shows that Codex
+//! runs the trusted hook and skips the changed one.
 //!
-//! The check needs a `codex` on the `PATH`, and no login and no network. It
-//! starts no thread, so no message reaches a model. Every folder is a
-//! throwaway folder, the login file is made up, and the model provider is a
-//! closed port of the loopback.
+//! The check needs a `codex` on the `PATH` and no login. It sends no message to
+//! a model: the model provider is a local server that refuses each request, and
+//! Codex runs a `SessionStart` hook before it connects. The plugins of Codex are
+//! off, because Codex fetches their list from the network. Every folder is a
+//! throwaway folder, and the login file is made up.
 //!
 //! Tier: Live, because it runs the real `codex`.
 //! Invocation:
@@ -21,28 +23,63 @@ mod support;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::TestEnv;
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn live_tests_enabled() -> bool {
     std::env::var("CODEX_SESSION_LIVE_TESTS").is_ok_and(|v| v == "1" || v == "true")
 }
 
-fn set_hook(env: &TestEnv, command: &str) {
+/// A model provider that answers each request with an error. A closed port does
+/// not end a run, because Codex then waits for the network.
+struct Provider {
+    runtime: tokio::runtime::Runtime,
+    server: MockServer,
+}
+
+impl Provider {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(400))
+                .mount(&server)
+                .await;
+            server
+        });
+        Self { runtime, server }
+    }
+
+    fn requests(&self) -> usize {
+        let requests = self.runtime.block_on(self.server.received_requests());
+        requests.unwrap().len()
+    }
+}
+
+fn set_hook(env: &TestEnv, provider: &Provider, command: &str) {
+    let url = provider.server.uri();
     let layer = format!(
-        r#"model_provider = "closed"
+        r#"model_provider = "local"
 check_for_update_on_startup = false
 
 [analytics]
 enabled = false
 
-[model_providers.closed]
-name = "closed"
-base_url = "http://127.0.0.1:9/v1"
+[features]
+plugins = false
+
+[model_providers.local]
+name = "local"
+base_url = "{url}/v1"
+request_max_retries = 0
+stream_max_retries = 0
 
 [[hooks.SessionStart]]
 
@@ -52,6 +89,34 @@ command = "{command}"
 "#
     );
     env.install_config_recipe("default", "config-layers:\n  - base\n", &[("base", &layer)]);
+}
+
+/// `codex-session` around the real `codex`, in the throwaway folders.
+fn command(env: &TestEnv, state_home: &Path, account: &str, group: &str) -> Command {
+    let codex = which::which("codex").expect("the live check needs codex on the PATH");
+    let mut cmd = env.std_cmd();
+    cmd.env("XDG_STATE_HOME", state_home)
+        .env("XDG_DATA_HOME", env.tmp.path().join("data"))
+        .env("CODEX_SESSION_CHILD_BIN", codex)
+        .current_dir(&env.home)
+        .args(["--account", account, "--group", group]);
+    cmd
+}
+
+/// Start a session with `exec`. It fails at the provider, after the hooks of
+/// the session start.
+fn exec(env: &TestEnv, provider: &Provider, state_home: &Path, account: &str, group: &str) {
+    let before = provider.requests();
+    let output = command(env, state_home, account, group)
+        .args(["exec", "--skip-git-repo-check", "hi"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    // The run got as far as the provider, so a hook that did not run was
+    // skipped and not merely missed.
+    assert!(provider.requests() > before, "{stderr}");
 }
 
 /// One `codex-session app-server` with its stdio.
@@ -64,14 +129,8 @@ struct AppServer {
 
 impl AppServer {
     fn start(env: &TestEnv, state_home: &Path, account: &str, group: &str) -> Self {
-        let codex = which::which("codex").expect("the live check needs codex on the PATH");
-        let mut child = env
-            .std_cmd()
-            .env("XDG_STATE_HOME", state_home)
-            .env("XDG_DATA_HOME", env.tmp.path().join("data"))
-            .env("CODEX_SESSION_CHILD_BIN", codex)
-            .current_dir(&env.home)
-            .args(["--account", account, "--group", group, "app-server"])
+        let mut child = command(env, state_home, account, group)
+            .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -158,7 +217,15 @@ fn status(env: &TestEnv, state_home: &Path, account: &str, group: &str) -> Strin
 }
 
 fn check_trust_is_carried(env: &TestEnv, state_home: &Path) {
-    set_hook(env, "true");
+    let provider = Provider::start();
+    let ran = env.tmp.path().join("ran");
+    let changed_ran = env.tmp.path().join("changed-ran");
+    let touch = |path: &Path| format!("touch '{}'", path.display());
+
+    set_hook(env, &provider, &touch(&ran));
+    exec(env, &provider, state_home, "alpha", "g1");
+    assert!(!ran.exists(), "nobody trusted the hook yet");
+
     let mut server = AppServer::start(env, state_home, "alpha", "g1");
     let hook = server.hook();
     assert_eq!(hook["trustStatus"], "untrusted");
@@ -169,9 +236,14 @@ fn check_trust_is_carried(env: &TestEnv, state_home: &Path) {
     assert_eq!(status(env, state_home, "alpha", "g1"), "trusted");
     assert_eq!(status(env, state_home, "beta", "g2"), "trusted");
 
-    set_hook(env, "true changed");
+    exec(env, &provider, state_home, "beta", "g2");
+    assert!(ran.exists(), "the trusted hook runs in the second account");
+
+    set_hook(env, &provider, &touch(&changed_ran));
     assert_eq!(status(env, state_home, "beta", "g2"), "modified");
     assert_eq!(status(env, state_home, "alpha", "g1"), "modified");
+    exec(env, &provider, state_home, "beta", "g2");
+    assert!(!changed_ran.exists(), "the changed hook does not run");
 }
 
 fn live_env() -> TestEnv {

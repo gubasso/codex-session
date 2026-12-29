@@ -45,6 +45,7 @@ retention_days = 90
   key.
 - The value is a whole number of 1 or more. The largest value is 4294967295. Any
   other value is an error, and 0 is an error too.
+- The key belongs in `[session]`. In `[account]` or any other table, it is an error.
 - A shorter time deletes at the next start: that start removes each unused group
   folder that is older than the new time.
 - A project file, `.codex-session/config.toml`, cannot set the key. The key in a

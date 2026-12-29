@@ -18,6 +18,7 @@ impl ConfigError {
             Self::UnknownKey { .. } => "config-unknown-key",
             Self::ExplicitConfigMissing(_) => "config-explicit-missing",
             Self::InvalidRetentionDays { .. } => "config-invalid-retention-days",
+            Self::MisplacedRetentionDays { .. } => "config-misplaced-retention-days",
             Self::ProjectRetentionDays { .. } => "config-project-retention-days",
             Self::Unreadable { .. } => "config-unreadable",
             Self::NonUtf8Path(_) => "config-non-utf8-path",
@@ -84,6 +85,13 @@ pub(crate) enum ConfigError {
         /// What figment found in the place of a valid value.
         #[source]
         source: figment::Error,
+    },
+
+    /// `retention_days` stands in `[account]`.
+    #[error("config: `retention_days` in [account] of {path}")]
+    MisplacedRetentionDays {
+        /// Source file path.
+        path: camino::Utf8PathBuf,
     },
 
     /// A project file sets `retention_days`, which only the user can set.

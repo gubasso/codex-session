@@ -203,14 +203,26 @@ struct FileSessionConfig {
     retention_days: Option<NonZeroU32>,
 }
 
+/// Accepts unknown keys, so that a file with a key of an old version loads.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct FileAccountConfig {
+    /// Never valid here. It belongs in `[session]`, and without this field a
+    /// key in the wrong table would silently mean the default.
+    retention_days: Option<serde::de::IgnoredAny>,
     registry_dir: Option<Utf8PathBuf>,
     quota_ttl_secs: Option<u64>,
     weekly_floor: Option<f64>,
     five_hour_threshold: Option<f64>,
     five_hour_weight: Option<f64>,
+}
+
+impl FileConfig {
+    fn has_misplaced_retention_days(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|account| account.retention_days.is_some())
+    }
 }
 
 impl CliOverrides {
@@ -351,10 +363,10 @@ impl Config {
             }
             // The user file is not read, so its `retention_days` is unknown.
             config.session.retention_days = None;
-            apply_file_config(&mut config, read_file_layer(path)?);
+            apply_file_config(&mut config, read_user_layer(path)?);
         } else {
             if let Some(path) = user.as_ref() {
-                apply_file_config(&mut config, read_file_layer(path)?);
+                apply_file_config(&mut config, read_user_layer(path)?);
             }
             if let Some(path) = project.as_ref() {
                 apply_file_config(&mut config, read_project_layer(path, &user_file)?);
@@ -389,6 +401,15 @@ fn read_file_layer(path: &Utf8PathBuf) -> Result<FileConfig, ConfigError> {
         .map_err(|source| map_figment_file_error(path, source))
 }
 
+/// Read the user file, or the `--config` file that replaces it.
+fn read_user_layer(path: &Utf8PathBuf) -> Result<FileConfig, ConfigError> {
+    let layer = read_file_layer(path)?;
+    if layer.has_misplaced_retention_days() {
+        return Err(ConfigError::MisplacedRetentionDays { path: path.clone() });
+    }
+    Ok(layer)
+}
+
 /// Read a project file. It belongs to a repository, and `retention_days`
 /// decides over the conversations of every account, so it cannot set the key.
 fn read_project_layer(
@@ -397,10 +418,11 @@ fn read_project_layer(
 ) -> Result<FileConfig, ConfigError> {
     let err = match read_file_layer(path) {
         Ok(layer)
-            if layer
-                .session
-                .as_ref()
-                .is_none_or(|session| session.retention_days.is_none()) =>
+            if !layer.has_misplaced_retention_days()
+                && layer
+                    .session
+                    .as_ref()
+                    .is_none_or(|session| session.retention_days.is_none()) =>
         {
             return Ok(layer);
         }

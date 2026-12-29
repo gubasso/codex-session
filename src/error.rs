@@ -447,6 +447,12 @@ fn config_error_detail(err: &crate::config::ConfigError) -> ErrorDetail {
                 std::num::NonZeroU32::MAX
             ),
         },
+        ConfigError::MisplacedRetentionDays { .. } => ErrorDetail {
+            what: "config: `retention_days` is not a key of [account]".to_owned(),
+            why_line: "the key belongs in [session] of the user file, or of the file that \
+                replaces it with --config"
+                .to_owned(),
+        },
         ConfigError::ProjectRetentionDays { .. } => ErrorDetail {
             what: "config: a project file cannot set `retention_days`".to_owned(),
             why_line: "the key applies to the conversations of every account, so only the user \
@@ -900,6 +906,7 @@ fn error_path(err: &AppError) -> Option<String> {
             | ConfigError::UnknownKey { path, .. }
             | ConfigError::ExplicitConfigMissing(path)
             | ConfigError::InvalidRetentionDays { path, .. }
+            | ConfigError::MisplacedRetentionDays { path }
             | ConfigError::ProjectRetentionDays { path, .. }
             | ConfigError::Unreadable { path, .. }
             | ConfigError::ConfigRecipeNotFound { path, .. }
@@ -1172,6 +1179,7 @@ const fn static_error_hint(err: &AppError) -> Option<&'static str> {
             | ConfigError::CurrentDir(_)
             | ConfigError::Parse { .. }
             | ConfigError::InvalidRetentionDays { .. }
+            | ConfigError::MisplacedRetentionDays { .. }
             | ConfigError::ProjectRetentionDays { .. }
             | ConfigError::NonUtf8Path(_)
             | ConfigError::Io(_)

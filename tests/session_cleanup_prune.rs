@@ -138,6 +138,63 @@ fn an_unknown_session_key_deletes_nothing() {
 }
 
 #[test]
+fn the_key_in_the_account_table_deletes_nothing() {
+    for value in ["90", "0", "\"90\""] {
+        let contents = format!("[account]\nweekly_floor = 10.0\nretention_days = {value}\n");
+        let belongs = "the key belongs in [session] of the user file";
+
+        let env = TestEnv::new();
+        env.make_fake_codex();
+        write_user_config(&env, &contents);
+        let stderr = assert_refused(&env, env.cmd().arg("version"));
+        let file = env.wrapper_user_config_path();
+        assert!(stderr.contains(file.to_str().unwrap()), "{stderr}");
+        assert!(stderr.contains(belongs), "{stderr}");
+
+        let env = TestEnv::new();
+        env.make_fake_codex();
+        let explicit = env.tmp.path().join("explicit.toml");
+        std::fs::write(
+            &explicit,
+            format!("[session]\nretention_days = 90\n{contents}"),
+        )
+        .unwrap();
+        let stderr = assert_refused(
+            &env,
+            env.cmd()
+                .args(["--config", explicit.to_str().unwrap(), "version"]),
+        );
+        assert!(stderr.contains(explicit.to_str().unwrap()), "{stderr}");
+        assert!(stderr.contains(belongs), "{stderr}");
+
+        let env = TestEnv::new();
+        env.make_fake_codex();
+        let project = env.home.join(".codex-session/config.toml");
+        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+        std::fs::write(&project, &contents).unwrap();
+        let stderr = assert_refused(&env, env.cmd().current_dir(&env.home).arg("version"));
+        let user_file = env.wrapper_user_config_path();
+        assert!(stderr.contains(project.to_str().unwrap()), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "move the key to [session] in your user file {}",
+                user_file.display()
+            )),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn an_old_account_key_is_still_accepted() {
+    let env = TestEnv::new();
+    env.make_fake_codex();
+    write_user_config(&env, "[account]\npinned = \"default\"\n");
+
+    env.cmd().arg("version").assert().success();
+}
+
+#[test]
 fn a_project_file_cannot_set_the_retention() {
     for value in ["1", "90", "0", "99999999999999999999"] {
         let env = TestEnv::new();

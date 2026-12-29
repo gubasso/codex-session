@@ -217,12 +217,49 @@ fn the_key_in_the_account_table_deletes_nothing() {
 }
 
 #[test]
-fn an_old_account_key_is_still_accepted() {
-    let env = TestEnv::new();
-    env.make_fake_codex();
-    write_user_config(&env, "[account]\npinned = \"default\"\n");
+fn the_key_hidden_below_the_account_table_deletes_nothing() {
+    for (contents, message) in [
+        (
+            "[account]\nsession.retention_days = 90\n",
+            "unknown key `session`",
+        ),
+        (
+            "[account.session]\nretention_days = 90\n",
+            "unknown key `session`",
+        ),
+        ("[account.foo]\nretention_days = 90\n", "unknown key `foo`"),
+        (
+            "[account]\nretention-days = 90\n",
+            "unknown key `retention-days`",
+        ),
+        (
+            "[account.pinned]\nretention_days = 90\n",
+            "config: parse error",
+        ),
+        (
+            "[account.default]\nretention_days = 90\n",
+            "config: parse error",
+        ),
+    ] {
+        let env = TestEnv::new();
+        env.make_fake_codex();
+        write_user_config(&env, contents);
 
-    env.cmd().arg("version").assert().success();
+        let stderr = assert_refused(&env, env.cmd().arg("version"));
+
+        assert!(stderr.contains(message), "{contents}: {stderr}");
+    }
+}
+
+#[test]
+fn an_old_account_key_is_still_accepted() {
+    for key in ["pinned", "default"] {
+        let env = TestEnv::new();
+        env.make_fake_codex();
+        write_user_config(&env, &format!("[account]\n{key} = \"work\"\n"));
+
+        env.cmd().arg("version").assert().success();
+    }
 }
 
 #[test]

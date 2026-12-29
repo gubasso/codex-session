@@ -271,9 +271,8 @@ CLI flags > environment variables > project config > user config > defaults
 Implemented with [`figment`](https://docs.rs/figment) plus
 [`directories`](https://docs.rs/directories) for XDG paths. The structs
 of the configuration file use `#[serde(deny_unknown_fields)]`, so a typo
-is an error. `[account]` is the exception: it ignores unknown keys, so
-that a file with an old key such as `pinned` loads. It refuses only
-`retention_days`, which belongs in `[session]`.
+is an error. `[account]` still accepts its old keys `pinned` and
+`default` and ignores their values, so that an old file loads.
 
 `retention_days` of `[session]` is the exception to the layers: only the user file or
 the `--config` file sets it.

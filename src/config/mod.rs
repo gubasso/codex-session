@@ -203,13 +203,17 @@ struct FileSessionConfig {
     retention_days: Option<NonZeroU32>,
 }
 
-/// Accepts unknown keys, so that a file with a key of an old version loads.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields, default)]
 struct FileAccountConfig {
-    /// Never valid here. It belongs in `[session]`, and without this field a
-    /// key in the wrong table would silently mean the default.
+    /// Never valid here. The field gives a clearer message than an unknown key.
     retention_days: Option<serde::de::IgnoredAny>,
+    /// Keys of old versions, ignored so that an old file loads. A text, so that
+    /// no table with other keys passes below them.
+    #[allow(dead_code)]
+    default: Option<String>,
+    #[allow(dead_code)]
+    pinned: Option<String>,
     registry_dir: Option<Utf8PathBuf>,
     quota_ttl_secs: Option<u64>,
     weekly_floor: Option<f64>,

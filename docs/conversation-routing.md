@@ -6,7 +6,8 @@ in the account and the group of that conversation. In the tables, "owner" is tha
 account and that group. "Selected" is the account and the group that codex-session
 picks for a command with no conversation.
 
-The tables describe the commands of codex-cli 0.167.0.
+The tables describe the commands of codex-cli 0.167.0. codex-session also knows the
+options of codex-cli 0.180.0 that take a value.
 
 ## Commands with an id
 
@@ -79,7 +80,7 @@ id turns a refused command into a deletion with no question.
 | `agents`, `migrate-rollouts` without `--thread`                   | selected                                                                     |
 
 No other command takes a conversation. `apply` and `cloud` take the id of a cloud
-task.
+task. Codex 0.180.0 no longer has these two commands.
 
 With `--last`, the first argument is the prompt and not a conversation. The
 wrapper puts the id of the last conversation directly after `resume` or `fork`.
@@ -92,6 +93,10 @@ exit code 75 until a new one is indexed.
 
 With `--remote`, the conversation lives on another server. The command then runs
 in the selected account.
+
+The same applies to `--cloud` of Codex 0.180.0. Its help text says "Open the session
+on Codex Cloud", so the conversation is not on this host. This follows from the help
+text only. Nobody opened a session with `--cloud`.
 
 ## Account, quota, and unknown options
 

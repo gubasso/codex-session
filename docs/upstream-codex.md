@@ -5,7 +5,7 @@ behaves, used as the source of truth for any change in `codex-session` that
 depends on codex's config, auth, trust, or process semantics. Don't guess —
 consult or update this file.
 
-- **Last verified:** 2026-12-28
+- **Last verified:** 2026-12-29
 - **Codex version SoT:** `codex-session --version` (prints child binary path + version).
 - **Maintenance:** if this file looks stale (codex has released several
   versions since `Last verified`), re-run the **Re-verification recipe**
@@ -591,7 +591,7 @@ trusted_content_hash = "..."
 
 ## F20 — Commands that name a conversation
 
-These commands of codex-cli 0.167.0 take a conversation:
+These commands of codex-cli 0.167.0 and 0.180.0 take a conversation:
 
 | Command                          | Takes                                           |
 | -------------------------------- | ----------------------------------------------- |
@@ -605,8 +605,31 @@ These commands of codex-cli 0.167.0 take a conversation:
 | `delete <SESSION>`               | id or name. With `--force`, only an id          |
 | `migrate-rollouts --thread <ID>` | id, repeatable. Without the option, all of them |
 
-`e` is an alias of `exec`. `apply` and `cloud` take the id of a cloud task, not of
-a conversation.
+`e` is an alias of `exec`. In 0.167.0, `apply` and `cloud` take the id of a cloud
+task, not of a conversation. Version 0.180.0 refuses `apply`, its alias `a`, and
+`cloud` as unknown commands.
+
+Version 0.180.0 adds these options that take exactly one value:
+
+| Option                    | Root, `resume`, `fork` | `exec`, `exec fork` | `exec resume` |
+| ------------------------- | ---------------------- | ------------------- | ------------- |
+| `--env`                   | new                    | new                 | new           |
+| `--web-search`            | no                     | new                 | new           |
+| `--approvals-reviewer`    | no                     | new                 | new           |
+| `--service-tier`          | no                     | new                 | no            |
+| `--reasoning-summary`     | no                     | new                 | new           |
+| `--verbosity`             | no                     | new                 | new           |
+| `--effort`                | no                     | new                 | new           |
+| `--remote`                | in 0.167.0 too         | new                 | new           |
+| `--remote-auth-token-env` | in 0.167.0 too         | new                 | new           |
+
+"No" means that the command refuses the option as unknown. `queue`, `archive`,
+`unarchive`, `delete`, and `migrate-rollouts` have no new option.
+
+Version 0.180.0 also adds `--cloud`, an option with no value, to the root, `resume`,
+`fork`, `exec`, `exec resume`, and `exec fork`. Its help text is "Open the session on
+Codex Cloud". So a conversation of such a command is not in a `CODEX_HOME` of this
+host. This follows from the help text only. Nobody opened a session with `--cloud`.
 
 Each command looks only in its own `CODEX_HOME`. For a conversation of another
 `CODEX_HOME`, `queue`, `archive`, and `delete` exit with code 1.
@@ -648,7 +671,10 @@ These files of `CODEX_HOME` matter for a lookup from outside:
   `rollout-*.jsonl` to `rollout-*.jsonl.zst`, and it reads both forms.
 
 - **Sources:** `codex <command> --help` of codex-cli 0.167.0 and experiments with
-  it, both on 2026-12-28.
+  it, both on 2026-12-28. The commands and the options of 0.180.0 come from
+  `codex <command> --help` and `codex <command> <option> <value> --help` on
+  2026-12-29. The rules for the lookup and the files were not checked again with
+  0.180.0.
   `lookup` and `display_label` in [`tui/src/named_session_lookup.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/tui/src/named_session_lookup.rs),
   `lookup_session_target_with_app_server` in [`tui/src/lib.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/tui/src/lib.rs),
   `resolve_session_target` in [`tui/src/session_archive_commands.rs`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/tui/src/session_archive_commands.rs),

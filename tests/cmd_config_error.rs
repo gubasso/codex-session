@@ -68,7 +68,8 @@ fn explicit_missing_config_exits_seventy_eight() {
         .code(78)
         .stderr(predicate::str::contains(
             "explicit config file does not exist",
-        ));
+        ))
+        .stderr(predicate::str::contains("CODEX_SESSION_CONFIG").not());
 }
 
 /// The file exists, so the defaults must not apply in its place.

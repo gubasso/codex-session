@@ -113,6 +113,7 @@ fn a_wrong_retention_deletes_nothing() {
         "[30]",
         "4294967296",
         "99999999999999999999",
+        "-99999999999999999999",
     ] {
         let env = TestEnv::new();
         env.make_fake_codex();
@@ -127,6 +128,32 @@ fn a_wrong_retention_deletes_nothing() {
         ] {
             assert!(stderr.contains(part), "{value}: no `{part}` in {stderr}");
         }
+    }
+}
+
+/// The message tells about the syntax, not about the rule of the key.
+#[test]
+fn a_syntax_error_beside_the_key_is_a_parse_error() {
+    for contents in [
+        "[session]\nretention_days = 90\nretention_days = 90\n",
+        "[session]\nretention_days = \n",
+        "[log]\nverbose = 99999999999999999999 # not retention_days\n",
+    ] {
+        let env = TestEnv::new();
+        env.make_fake_codex();
+        write_user_config(&env, contents);
+        let stderr = assert_refused(&env, env.cmd().arg("version"));
+        assert!(stderr.contains("config: parse error"), "{stderr}");
+        assert!(!stderr.contains("must be a whole number"), "{stderr}");
+
+        let env = TestEnv::new();
+        env.make_fake_codex();
+        let project = env.home.join(".codex-session/config.toml");
+        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+        std::fs::write(&project, contents).unwrap();
+        let stderr = assert_refused(&env, env.cmd().current_dir(&env.home).arg("version"));
+        assert!(stderr.contains("config: parse error"), "{stderr}");
+        assert!(!stderr.contains("a project file cannot"), "{stderr}");
     }
 }
 

@@ -437,11 +437,10 @@ fn config_error_detail(err: &crate::config::ConfigError) -> ErrorDetail {
         },
         ConfigError::ExplicitConfigMissing(_) => ErrorDetail {
             what: "config: explicit config file does not exist".to_owned(),
-            why_line: "the file referenced by --config or CODEX_SESSION_CONFIG was not found"
-                .to_owned(),
+            why_line: "the file referenced by --config was not found".to_owned(),
         },
         ConfigError::InvalidRetentionDays { .. } => ErrorDetail {
-            what: "config: invalid value of `retention_days` in [session]".to_owned(),
+            what: "config: invalid value of `retention_days`".to_owned(),
             why_line: format!(
                 "`retention_days` must be a whole number from 1 to {}",
                 std::num::NonZeroU32::MAX

@@ -78,7 +78,7 @@ pub(crate) enum ConfigError {
     ExplicitConfigMissing(camino::Utf8PathBuf),
 
     /// The value of `retention_days` breaks its rule.
-    #[error("config: invalid value of `retention_days` in [session] of {path}")]
+    #[error("config: invalid value of `retention_days` in {path}")]
     InvalidRetentionDays {
         /// Source file path.
         path: camino::Utf8PathBuf,

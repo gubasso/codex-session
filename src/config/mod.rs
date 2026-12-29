@@ -722,13 +722,26 @@ fn map_figment_file_error(path: &Utf8PathBuf, source: figment::Error) -> ConfigE
     }
 }
 
-/// True when the value of `retention_days` caused the error. A number that TOML
-/// itself cannot hold fails in the parser, which quotes the line but gives no
-/// key path.
+/// True when the value of `retention_days` caused the error.
 fn concerns_retention_days(source: &figment::Error) -> bool {
     const KEY: &str = "retention_days";
-    source.path.iter().any(|segment| segment == KEY)
-        || matches!(&source.kind, figment::error::Kind::Message(text) if text.contains(KEY))
+    if source.path.iter().any(|segment| segment == KEY) {
+        return true;
+    }
+    // A number that TOML itself cannot hold fails in the parser, which gives
+    // no key path. Its message quotes the line, as `2 | retention_days = …`.
+    let figment::error::Kind::Message(text) = &source.kind else {
+        return false;
+    };
+    text.contains("to fit in target type")
+        && text
+            .lines()
+            .filter_map(|line| line.split_once(" | "))
+            .any(|(_, code)| {
+                code.split('#')
+                    .next()
+                    .is_some_and(|code| code.contains(KEY))
+            })
 }
 
 fn parse_log_format(key: &str, value: &str) -> Result<LogFormat, ConfigError> {

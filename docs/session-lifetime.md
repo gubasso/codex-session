@@ -41,6 +41,9 @@ Set it in the user configuration file, `$XDG_CONFIG_HOME/codex-session/config.to
 retention_days = 90
 ```
 
+If `XDG_CONFIG_HOME` is not set or is a relative path, the user file is
+`~/.config/codex-session/config.toml`.
+
 - The default is 30. It applies if the user file does not exist or does not set the
   key.
 - The value is a whole number of 1 or more. The largest value is 4294967295. Any

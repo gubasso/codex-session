@@ -114,10 +114,10 @@ activity. It keeps the folder of a running session. To change the number of days
 `retention_days` in the user configuration file. See
 [`docs/session-lifetime.md`](./docs/session-lifetime.md#the-key-retention_days).
 
-If the wrapper configuration exists but cannot be read, each command that reads it
+If the user file `config.toml` exists but cannot be read, each command that reads it
 fails with exit code 78. This includes a file with no read permission, a symbolic
 link that points to nothing, and a folder in the place of the file. The defaults
-apply only when no `config.toml` exists.
+apply only when the user file does not exist.
 
 ConfigRecipe manifests list an ordered `config-layers:` array. Each layer is
 parsed from `configs/<name>.toml`, deep-merged in order, stripped of its

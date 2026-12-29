@@ -23,6 +23,10 @@ fn set_age(path: &Path, age: Duration) {
     filetime::set_file_mtime(path, time).unwrap();
 }
 
+fn set_mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 /// A folder of the old layout, which the first good start removes.
 fn legacy_folder(env: &TestEnv) -> PathBuf {
     let legacy = env.legacy_state_sessions_root().join("pid-old");
@@ -273,22 +277,29 @@ fn an_explicit_file_without_the_key_cleans_up_no_group_folder() {
 #[test]
 fn an_unreadable_user_file_deletes_nothing() {
     type Prepare = fn(&Path);
-    let cases: [(&str, Prepare); 3] = [
+    let cases: [(&str, Prepare); 4] = [
         ("no permission", |file| {
             std::fs::write(file, "[session]\nretention_days = 90\n").unwrap();
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            set_mode(file, 0o000);
         }),
         ("dangling link", |file| {
             symlink("missing.toml", file).unwrap();
         }),
         ("folder", |file| std::fs::create_dir(file).unwrap()),
+        ("folder above that nobody can search", |file| {
+            std::fs::write(file, "[session]\nretention_days = 90\n").unwrap();
+            set_mode(file.parent().unwrap(), 0o000);
+        }),
     ];
     for (case, prepare) in cases {
         let env = TestEnv::new();
         env.make_fake_codex();
-        prepare(&env.wrapper_user_config_path());
+        let file = env.wrapper_user_config_path();
+        prepare(&file);
 
         let stderr = assert_refused(&env, env.cmd().arg("version"));
+
+        set_mode(file.parent().unwrap(), 0o700);
 
         assert!(
             stderr.contains("cannot read the configuration file"),

@@ -29,6 +29,7 @@ expression: value
     "verbose": 0
   },
   "manifest-path": "<TMP>/config/codex-session/config-recipes/default.yaml",
+  "retention-days": 30,
   "session-root": "<TMP>/state/codex-session",
   "session-root-source": "state",
   "sources": {

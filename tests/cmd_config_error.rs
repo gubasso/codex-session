@@ -3,6 +3,7 @@
 
 pub mod support;
 
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 
 use predicates::prelude::*;
@@ -67,5 +68,67 @@ fn explicit_missing_config_exits_seventy_eight() {
         .code(78)
         .stderr(predicate::str::contains(
             "explicit config file does not exist",
-        ));
+        ))
+        .stderr(predicate::str::contains("CODEX_SESSION_CONFIG").not());
+}
+
+/// The file exists, so the defaults must not apply in its place.
+#[test]
+fn unreadable_user_config_exits_seventy_eight() {
+    let env = TestEnv::new();
+    let config_path = env.wrapper_user_config_path();
+    let expect_error = |why: &str| {
+        env.cmd()
+            .arg("version")
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(78)
+            .stderr(predicate::str::contains(
+                "config: cannot read the configuration file",
+            ))
+            .stderr(predicate::str::contains(config_path.to_str().unwrap()))
+            .stderr(predicate::str::contains(why));
+    };
+
+    write_file(&config_path, "");
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    expect_error("Permission denied");
+    std::fs::remove_file(&config_path).unwrap();
+
+    std::fs::create_dir(&config_path).unwrap();
+    expect_error("not a regular file");
+    std::fs::remove_dir(&config_path).unwrap();
+
+    symlink(env.tmp.path().join("missing.toml"), &config_path).unwrap();
+    expect_error("points to nothing");
+    std::fs::remove_file(&config_path).unwrap();
+
+    let folder = config_path.parent().unwrap();
+    std::fs::remove_dir(folder).unwrap();
+    symlink(env.tmp.path().join("missing"), folder).unwrap();
+    expect_error("points to nothing");
+}
+
+#[test]
+fn missing_user_config_folder_means_the_defaults() {
+    let env = TestEnv::new();
+    env.make_fake_codex();
+    std::fs::remove_dir_all(&env.config_home).unwrap();
+
+    env.cmd().arg("version").assert().success();
+}
+
+#[test]
+fn dangling_project_config_exits_seventy_eight() {
+    let env = TestEnv::new();
+    let folder = env.home.join("repo/.codex-session");
+    std::fs::create_dir_all(&folder).unwrap();
+    symlink("missing.toml", folder.join("config.toml")).unwrap();
+
+    env.cmd()
+        .current_dir(env.home.join("repo"))
+        .arg("version")
+        .assert()
+        .code(78)
+        .stderr(predicate::str::contains("points to nothing"));
 }

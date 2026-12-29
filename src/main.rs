@@ -91,11 +91,18 @@ async fn main() -> ExitCode {
     let runtime_root = ctx.config.paths.runtime_dir.as_deref();
     crate::services::session::cleanup::prune_legacy_pid_dirs(state_root, runtime_root);
 
-    let accounts_root = state_root.join("accounts");
-    crate::services::session::cleanup::prune_stale_sessions_all_accounts(
-        &accounts_root,
-        crate::services::session::cleanup::MAX_IDLE,
-    );
+    if let Some(max_age) = ctx.config.session.retention() {
+        crate::services::session::cleanup::prune_stale_sessions_all_accounts(
+            &state_root.join("accounts"),
+            max_age,
+        );
+    } else {
+        tracing::debug!(
+            op = "session.prune",
+            outcome = "skipped",
+            reason = "the --config file does not set retention_days"
+        );
+    }
     match commands::dispatch::run(Arc::clone(&ctx), cli).await {
         Ok(code) => ExitCode::from(code),
         Err(err) => error::print_and_exit(&err, &ctx.global),

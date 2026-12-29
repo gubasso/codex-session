@@ -269,9 +269,15 @@ CLI flags > environment variables > project config > user config > defaults
 ```
 
 Implemented with [`figment`](https://docs.rs/figment) plus
-[`directories`](https://docs.rs/directories) for XDG paths. All
-config structs use `#[serde(deny_unknown_fields)]` so typos surface
-as errors instead of being silently ignored.
+[`directories`](https://docs.rs/directories) for XDG paths. The structs
+of the configuration file use `#[serde(deny_unknown_fields)]`, so a typo
+is an error. `[account]` still accepts its old keys `pinned` and
+`default` and ignores their values, so that an old file loads.
+
+`retention_days` of `[session]` is the exception to the layers: only the user file or
+the `--config` file sets it.
+[docs/session-lifetime.md](./docs/session-lifetime.md#the-key-retention_days) states
+its rules.
 
 All `CODEX_SESSION_*` environment variables are handled in
 `src/config/mod.rs::apply_env_layer()`. Run `codex-session help` for the

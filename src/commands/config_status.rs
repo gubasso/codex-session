@@ -22,6 +22,8 @@ pub(crate) struct ConfigStatusView {
     pub(crate) accounts_in_cooldown: usize,
     pub(crate) session_root: Utf8PathBuf,
     pub(crate) session_root_source: String,
+    /// `None` when this start cleans up no group folder.
+    pub(crate) retention_days: Option<std::num::NonZeroU32>,
     pub(crate) child_bin: Option<Utf8PathBuf>,
     pub(crate) log: LogView,
     pub(crate) sources: SourcesView,
@@ -154,6 +156,7 @@ pub(crate) fn build_view(
             crate::services::session::dir::SessionRootSource::Runtime => "runtime".to_owned(),
             crate::services::session::dir::SessionRootSource::State => "state".to_owned(),
         },
+        retention_days: ctx.config.session.retention_days,
         child_bin: ctx.resolved_child().ok().cloned(),
         log: LogView {
             file: ctx

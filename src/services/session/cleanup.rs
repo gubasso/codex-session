@@ -2,7 +2,7 @@
 //!
 //! What this is: pruning of group folders that no session uses and that had
 //! no activity for a while, plus the one-time prune of the legacy layout.
-//! What this is not: durable retention policy.
+//! What this is not: the retention time, which the configuration owns.
 //!
 //! A group folder holds the conversations of the user. Each doubt, such as a
 //! failed read or a failed lock, keeps the folder.
@@ -12,9 +12,6 @@ use std::time::{Duration, SystemTime};
 use camino::{Utf8Path, Utf8PathBuf};
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
-
-/// How long a group folder stays after its last activity.
-pub(crate) const MAX_IDLE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// The folders of `CODEX_HOME` that hold rollouts. Codex writes to a rollout
 /// without a change to the time of any folder above it.

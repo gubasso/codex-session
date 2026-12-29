@@ -410,6 +410,7 @@ fn detail(err: &AppError) -> ErrorDetail {
     }
 }
 
+#[allow(clippy::too_many_lines)] // One arm for each error.
 fn config_error_detail(err: &crate::config::ConfigError) -> ErrorDetail {
     use crate::config::ConfigError;
 
@@ -436,8 +437,30 @@ fn config_error_detail(err: &crate::config::ConfigError) -> ErrorDetail {
         },
         ConfigError::ExplicitConfigMissing(_) => ErrorDetail {
             what: "config: explicit config file does not exist".to_owned(),
-            why_line: "the file referenced by --config or CODEX_SESSION_CONFIG was not found"
+            why_line: "the file referenced by --config was not found".to_owned(),
+        },
+        ConfigError::InvalidRetentionDays { .. } => ErrorDetail {
+            what: "config: invalid value of `retention_days`".to_owned(),
+            why_line: format!(
+                "`retention_days` must be a whole number from 1 to {}",
+                std::num::NonZeroU32::MAX
+            ),
+        },
+        ConfigError::MisplacedRetentionDays { .. } => ErrorDetail {
+            what: "config: `retention_days` is not a key of [account]".to_owned(),
+            why_line: "the key belongs in [session] of the user file, or of the file that \
+                replaces it with --config"
                 .to_owned(),
+        },
+        ConfigError::ProjectRetentionDays { .. } => ErrorDetail {
+            what: "config: a project file cannot set `retention_days`".to_owned(),
+            why_line: "the key applies to the conversations of every account, so only the user \
+                sets it"
+                .to_owned(),
+        },
+        ConfigError::Unreadable { source, .. } => ErrorDetail {
+            what: "config: cannot read the configuration file".to_owned(),
+            why_line: source.to_string(),
         },
         ConfigError::NonUtf8Path(source) => ErrorDetail {
             what: "config: non-utf8 path".to_owned(),
@@ -881,6 +904,10 @@ fn error_path(err: &AppError) -> Option<String> {
             ConfigError::Parse { path, .. }
             | ConfigError::UnknownKey { path, .. }
             | ConfigError::ExplicitConfigMissing(path)
+            | ConfigError::InvalidRetentionDays { path, .. }
+            | ConfigError::MisplacedRetentionDays { path }
+            | ConfigError::ProjectRetentionDays { path, .. }
+            | ConfigError::Unreadable { path, .. }
             | ConfigError::ConfigRecipeNotFound { path, .. }
             | ConfigError::ManifestParse { path, .. }
             | ConfigError::ManifestSchema { path, .. }
@@ -995,6 +1022,11 @@ fn error_hint(err: &AppError) -> Option<Cow<'static, str>> {
                 "the rollout is absent or deleted; start a fresh thread with `codex-session exec …`"
             }
         })),
+        AppError::Config(crate::config::ConfigError::ProjectRetentionDays {
+            user_file, ..
+        }) => Some(Cow::Owned(format!(
+            "move the key to [session] in your user file {user_file}"
+        ))),
         AppError::CodexUnhandled { log_glob, .. } => {
             Some(Cow::Owned(format!("full detail in {log_glob}")))
         }
@@ -1095,6 +1127,9 @@ const fn static_error_hint(err: &AppError) -> Option<&'static str> {
         AppError::Config(ConfigError::ExplicitConfigMissing(_)) => {
             Some("pass --config PATH to an existing file or remove the override")
         }
+        AppError::Config(ConfigError::Unreadable { .. }) => {
+            Some("repair the file, its permissions, or the symbolic link that leads to it")
+        }
         AppError::Config(ConfigError::ConfigRecipeNotFound { .. }) => {
             Some("run `codex-session config-recipe list` to inspect available config recipes")
         }
@@ -1142,6 +1177,9 @@ const fn static_error_hint(err: &AppError) -> Option<&'static str> {
             | ConfigError::NoHomeDir
             | ConfigError::CurrentDir(_)
             | ConfigError::Parse { .. }
+            | ConfigError::InvalidRetentionDays { .. }
+            | ConfigError::MisplacedRetentionDays { .. }
+            | ConfigError::ProjectRetentionDays { .. }
             | ConfigError::NonUtf8Path(_)
             | ConfigError::Io(_)
             | ConfigError::EnvParse { .. }

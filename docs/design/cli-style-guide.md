@@ -296,7 +296,7 @@ Supported output formats per command:
 ### `version` and Global `--version`
 
 ```text
-codex-session 0.2.0
+codex-session 0.3.0
 codex /usr/local/bin/codex 1.0.2
 account:         cwnt (source: auto)
 ```
@@ -332,6 +332,7 @@ accounts:             2 (1 in cooldown)
 active-auth:          true
 session-root:         /home/gu/.local/state/codex-session/sessions
 session-source:       default
+retention-days:       30
 child-bin:            /usr/local/bin/codex
 layers:
   base => /path/to/base.toml (exists=true)

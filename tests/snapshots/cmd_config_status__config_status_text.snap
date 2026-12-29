@@ -13,6 +13,7 @@ accounts:       1 (0 in cooldown)
 active-auth:    true
 session-root:   <TMP>/state/codex-session
 session-source: state
+retention-days: 30
 child-bin:      <TMP>/bin/codex
 layers:
   base => <TMP>/config/codex-session/configs/base.toml (exists=true)

@@ -582,13 +582,14 @@ fn only_a_resume_records_the_owner() {
 }
 
 #[test]
-fn remote_keeps_the_selected_account() {
+fn remote_and_cloud_keep_the_selected_account() {
     let env = env_with_conversation();
     let selected = codex_home(&env, &["exec", "hi"]);
     for args in [
         &["resume", "--remote", "host", ID][..],
         &["--remote=host", "fork", UNKNOWN_ID],
         &["queue", "--thread", ID, "--remote", "host"],
+        &["exec", "resume", "--cloud", ID],
     ] {
         assert_eq!(codex_home(&env, args), selected, "command: {args:?}");
     }

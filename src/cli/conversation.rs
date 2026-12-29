@@ -4,8 +4,8 @@
 //! conversation a `codex` command names, and it puts an id into the argv.
 //! What this is not: the search for the owner of that conversation.
 //!
-//! The tables hold the commands and the options of codex 0.167.0, see
-//! `docs/upstream-codex.md` F20.
+//! The tables hold the commands and the options of codex 0.167.0 and 0.180.0,
+//! see `docs/upstream-codex.md` F20.
 
 use std::ffi::OsString;
 
@@ -76,6 +76,7 @@ const INTERACTIVE: Options = Options {
         "--disable",
         "--remote",
         "--remote-auth-token-env",
+        "--env",
         "-m",
         "--model",
         "--local-provider",
@@ -108,6 +109,15 @@ const EXEC: Options = Options {
         "-C",
         "--cd",
         "--add-dir",
+        "--web-search",
+        "--approvals-reviewer",
+        "--service-tier",
+        "--env",
+        "--reasoning-summary",
+        "--verbosity",
+        "--effort",
+        "--remote",
+        "--remote-auth-token-env",
         "--thread-source",
         "--cyber-access-program",
         "--output-schema",
@@ -119,6 +129,9 @@ const EXEC: Options = Options {
 };
 
 /// `exec resume` and `exec fork`.
+///
+/// `exec resume` of codex 0.180.0 refuses `--service-tier` as an unknown
+/// option, and `exec fork` accepts it. In the shared table it does no harm.
 const EXEC_CONVERSATION: Options = Options {
     one: &[
         "-c",
@@ -127,6 +140,15 @@ const EXEC_CONVERSATION: Options = Options {
         "--disable",
         "-m",
         "--model",
+        "--web-search",
+        "--approvals-reviewer",
+        "--service-tier",
+        "--env",
+        "--reasoning-summary",
+        "--verbosity",
+        "--effort",
+        "--remote",
+        "--remote-auth-token-env",
         "--thread-source",
         "--cyber-access-program",
         "--output-schema",
@@ -191,6 +213,9 @@ const MIGRATE_ROLLOUTS: Options = Options {
 
 /// Root commands that take no conversation. Any other word is a prompt, and
 /// codex accepts a command after a prompt.
+///
+/// Codex 0.180.0 has no `apply`, `a`, and `cloud`. They stay in the list for
+/// 0.167.0, which is still in use.
 const OTHER_ROOT_COMMANDS: &[&str] = &[
     "agents",
     "review",
@@ -426,9 +451,13 @@ fn parse(argv: &[OsString]) -> Option<Parsed> {
     Some(parsed)
 }
 
-/// Codex prints a text and ends, or the conversation lives on another server.
+/// Codex prints a text and ends, or the conversation lives on another server
+/// or on Codex Cloud.
 fn leaves_no_target(option: &str) -> bool {
-    matches!(option, "-h" | "--help" | "-V" | "--version" | "--remote")
+    matches!(
+        option,
+        "-h" | "--help" | "-V" | "--version" | "--remote" | "--cloud"
+    )
 }
 
 /// The command of the argv, if it takes a conversation.
@@ -752,6 +781,44 @@ mod tests {
     }
 
     #[test]
+    fn an_option_of_codex_0_180_takes_its_value() {
+        const EXEC_OPTIONS: &[&str] = &[
+            "--web-search",
+            "--approvals-reviewer",
+            "--service-tier",
+            "--env",
+            "--reasoning-summary",
+            "--verbosity",
+            "--effort",
+            "--remote-auth-token-env",
+        ];
+        for (command, options) in [
+            ("resume", &["--env"][..]),
+            ("fork", &["--env"]),
+            ("exec resume", EXEC_OPTIONS),
+            ("exec fork", EXEC_OPTIONS),
+        ] {
+            for option in options {
+                check_id(&[
+                    &format!("{command} {option} value ID"),
+                    &format!("{command} {option}=value ID"),
+                    &format!("{command} ID {option} value"),
+                ]);
+            }
+        }
+        for option in EXEC_OPTIONS {
+            // As a value, the name of a command starts no command.
+            check_id(&[
+                &format!("exec {option} value resume ID"),
+                &format!("exec {option} fork resume ID"),
+            ]);
+        }
+        check_id(&["--env fork resume ID", "--env fork exec resume ID"]);
+        check("resume --env value --all", &LAST_ANY);
+        check("exec resume --effort high --all", &LAST_ANY);
+    }
+
+    #[test]
     fn image_takes_files_up_to_the_next_option() {
         check("resume -i a.png b.png --last", &LAST);
         check("resume -i a.png b.png", &Target::None);
@@ -766,12 +833,22 @@ mod tests {
     }
 
     #[test]
-    fn remote_names_none() {
+    fn remote_and_cloud_name_none() {
         for line in [
             "--remote host resume ID",
             "resume --remote=host ID",
             "resume ID --remote host",
             "queue --thread=ID --remote host",
+            "exec --remote host resume ID",
+            "exec resume --remote host ID",
+            "exec fork ID --remote host",
+            "--cloud resume ID",
+            "resume --cloud ID",
+            "resume --cloud --last",
+            "fork ID --cloud --env value",
+            "exec --cloud resume ID",
+            "exec resume --cloud ID",
+            "exec fork ID --cloud",
         ] {
             check(line, &Target::None);
         }
@@ -800,6 +877,10 @@ mod tests {
             ("exec resume --last --all-groups hi", "exec resume ID hi"),
             ("resume -m x --last hi", "resume ID -m x hi"),
             ("resume --last -- --last", "resume ID -- --last"),
+            (
+                "exec --env fork resume --effort high --last hi",
+                "exec --env fork resume ID --effort high hi",
+            ),
             ("fork -i a.png b.png --last", "fork ID -i a.png b.png"),
             // The prompt does not become a file.
             ("resume -i a.png --last hi", "resume ID -i a.png --all hi"),
@@ -826,6 +907,10 @@ mod tests {
             (
                 "queue --message talk --thread=talk",
                 "queue --message talk --thread=ID",
+            ),
+            (
+                "exec resume --effort talk talk",
+                "exec resume --effort talk ID",
             ),
             ("archive -m talk talk", "archive -m talk ID"),
             ("unarchive talk", "unarchive ID"),
